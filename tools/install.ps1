@@ -13,6 +13,13 @@ function Norm($p) { try { return [IO.Path]::GetFullPath($p).TrimEnd('\') } catch
 # ---------- частина з правами адміністратора (сон, кришка, брандмауер)
 if ($Admin) {
     try {
+        # стара копія могла бути запущена від адміністратора – звичайні права її не зупинять
+        Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*power_monitor.py*' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        foreach ($c in @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) {
+            $pr = Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue
+            if ($pr -and $pr.ProcessName -like 'python*') { Stop-Process -Id $pr.Id -Force -ErrorAction SilentlyContinue }
+        }
         powercfg /change standby-timeout-ac 0 | Out-Null
         powercfg /change standby-timeout-dc 0 | Out-Null
         powercfg /change hibernate-timeout-ac 0 | Out-Null

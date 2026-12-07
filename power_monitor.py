@@ -42,7 +42,7 @@ import socket
 import time as _time
 from datetime import datetime, timedelta, time as dtime
 
-__version__ = "1.3.1"
+__version__ = "1.3.2"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR, "data")
@@ -1792,9 +1792,26 @@ def stop_other_instances(port):
                        creationflags=0x08000000)
 
 
+def _server_class():
+    from http.server import ThreadingHTTPServer
+
+    class PMServer(ThreadingHTTPServer):
+        # На Windows SO_REUSEADDR дозволяє двом програмам слухати один порт – тоді браузер
+        # потрапляє до старої копії. Тому там порт займаємо ексклюзивно.
+        allow_reuse_address = sys.platform != "win32"
+        daemon_threads = True
+
+        def server_bind(self):
+            if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            super().server_bind()
+
+    return PMServer
+
+
 def run_web(open_browser=True, restart=False):
     import time
-    from http.server import ThreadingHTTPServer
+    ThreadingHTTPServer = _server_class()
     setup_logging()
     cfg = load_config()
     port = int(cfg.get("web_port", 8765))
