@@ -38,9 +38,11 @@ import urllib.request
 import zipfile
 import io
 import shutil
+import socket
+import time as _time
 from datetime import datetime, timedelta, time as dtime
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR, "data")
@@ -1271,6 +1273,38 @@ def row_json(mon, st, a, b, note, now):
             "dur": (end - a).total_seconds(), "note": note, "ongoing": ongoing}
 
 
+_ADDR_CACHE = {"t": 0.0, "data": None}
+
+
+def panel_addresses(port):
+    """Адреси, за якими панель відкривається з інших ПК: ім'я комп'ютера, повне доменне ім'я, IPv4."""
+    if _ADDR_CACHE["data"] and _time.time() - _ADDR_CACHE["t"] < 300:
+        return _ADDR_CACHE["data"]
+    host = socket.gethostname()
+    names, ips = [host], []
+    try:
+        fq = socket.getfqdn()
+        if fq and "." in fq and fq.lower() != host.lower() and not fq.endswith(".arpa"):
+            names.append(fq)
+    except Exception:
+        pass
+    try:  # основна адреса (через яку йде маршрут назовні; пакети не надсилаються)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+            sk.connect(("10.255.255.255", 1))
+            ips.append(sk.getsockname()[0])
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(host, None, socket.AF_INET):
+            ips.append(info[4][0])
+    except Exception:
+        pass
+    ips = [ip for i, ip in enumerate(ips) if ip not in ips[:i] and not ip.startswith(("127.", "169.254."))]
+    data = {"names": [f"http://{n}:{port}/" for n in names], "ips": [f"http://{ip}:{port}/" for ip in ips]}
+    _ADDR_CACHE.update(t=_time.time(), data=data)
+    return data
+
+
 def status_payload(mon, cfg, auth):
     now = datetime.now()
     rows4 = mon.all_rows_with_notes(now)
@@ -1299,6 +1333,7 @@ def status_payload(mon, cfg, auth):
         "gen": {"level": ginfo["level"], "left": ginfo["left"], "hours": ginfo["hours"]},
         "send": {k: (iso(v) if isinstance(v, datetime) else v) for k, v in SEND.items()},
         "update": update_json(),
+        "addresses": panel_addresses(int(cfg.get("web_port", 8765))),
     }
 
 

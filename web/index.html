@@ -215,6 +215,11 @@ textarea:focus{border-color:#86efac;box-shadow:0 0 0 3px rgba(34,197,94,.15)}
 .banner.upd{display:flex;background:#eff6ff;border:1px solid #bfdbfe;color:#1e40af}
 .banner .btn{margin-left:auto}
 .notes{white-space:pre-wrap;background:#f8fafc;border:1px solid var(--line);border-radius:10px;padding:12px;max-height:340px;overflow:auto;font-size:13px;margin-bottom:8px}
+.addr{display:flex;flex-direction:column;gap:6px}
+.addr div{display:flex;align-items:center;gap:8px}
+.addr code{background:#f1f5f9;border:1px solid var(--line);border-radius:8px;padding:5px 9px;font-size:13px;font-family:ui-monospace,Consolas,monospace}
+.addr .btn{padding:5px 10px;font-size:12px}
+.side .foot .url{color:#94a3b8;font-size:11px;margin-top:6px;word-break:break-all;font-family:ui-monospace,Consolas,monospace}
 </style>
 </head>
 <body>
@@ -238,6 +243,7 @@ textarea:focus{border-color:#86efac;box-shadow:0 0 0 3px rgba(34,197,94,.15)}
       <div id="pollTxt">Перевірка кожні 15 с</div>
       <a href="#" id="loginLink" style="display:none">🔒 Увійти для редагування</a>
       <a href="#" id="logoutBtn" style="display:none">Вийти з панелі</a>
+      <div class="url" id="sideUrl" title="Адреса панелі для інших комп'ютерів"></div>
       <div class="ver" id="ver"></div>
     </div>
   </aside>
@@ -460,6 +466,8 @@ textarea:focus{border-color:#86efac;box-shadow:0 0 0 3px rgba(34,197,94,.15)}
       <div class="card mt edit-only">
         <div class="form">
           <h4>Доступ до панелі з інших ПК</h4>
+          <label>Адреси панелі</label><div class="addr" id="addrList">—</div>
+          <div class="hint">Відкривай з будь-якого комп'ютера офісу. Ім'я комп'ютера зручніше: IP може змінитися</div>
           <label>Пароль</label><div id="pwState">—</div>
           <label>Новий пароль</label><input type="password" id="pwNew" autocomplete="new-password" placeholder="щонайменше 6 символів">
           <span></span><div class="toolbar" style="margin:0"><button class="btn primary" id="pwSet">Встановити пароль</button><button class="btn" id="pwClear">Зняти пароль</button></div>
@@ -617,6 +625,7 @@ async function loadStatus(){
   $('#loginLink').style.display = (!A.local && A.password_set && !A.logged_in) ? '' : 'none';
   $('#logoutBtn').style.display = (!A.local && A.logged_in) ? '' : 'none';
   $('#ver').textContent = 'Power Monitor ' + S.version;
+  renderAddr(S.addresses);
   const gb2 = $('#genBanner'), g = S.gen;
   gb2.className = 'banner' + (g.level === 'ok' ? '' : ' ' + g.level);
   gb2.innerHTML = g.level === 'overdue' ? `🛢 Генератору потрібне ТО (заміна масла) – перевищено інтервал <a href="#generator">Детальніше</a>`
@@ -854,6 +863,23 @@ $('#oSave').onclick = async () => {
   catch(e){ toast(e.message, true); }
 };
 document.querySelectorAll('[data-close]').forEach(b => b.onclick = () => $('#' + b.dataset.close).classList.remove('show'));
+
+/* ---------------- адреси панелі */
+function copyText(t){
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(t);
+  const ta = document.createElement('textarea'); ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.append(ta); ta.select(); document.execCommand('copy'); ta.remove(); return Promise.resolve();
+}
+let addrKey = '';
+function renderAddr(a){
+  if (!a) return;
+  const all = [...a.names, ...a.ips];
+  $('#sideUrl').textContent = all[0] || '';
+  const key = all.join('|'); if (key === addrKey) return; addrKey = key;
+  $('#addrList').innerHTML = all.length ? all.map(u => `<div><code>${esc(u)}</code><button class="btn" type="button" data-copy="${esc(u)}">Копіювати</button></div>`).join('')
+    : '<span class="note">Не вдалося визначити – подивись IP командою ipconfig</span>';
+}
+$('#addrList').addEventListener('click', e => { const b = e.target.closest('[data-copy]'); if (b) copyText(b.dataset.copy).then(() => toast('Адресу скопійовано: ' + b.dataset.copy)); });
 
 /* ---------------- оновлення */
 let U = null;
