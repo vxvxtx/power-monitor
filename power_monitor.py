@@ -40,7 +40,7 @@ import io
 import shutil
 from datetime import datetime, timedelta, time as dtime
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR, "data")
@@ -1656,6 +1656,13 @@ def make_handler(mon, cfg):
                     with LOCK:
                         save_config(cfg, data)
                     return self._send(200, {"ok": True})
+                if p == "/api/quit":
+                    if not self._local():
+                        return self._err(403, "Лише з цього комп'ютера")
+                    self._send(200, {"ok": True})
+                    if CONTROL["quit"]:
+                        threading.Timer(0.3, CONTROL["quit"]).start()
+                    return
                 if p == "/api/update/install":
                     if not UPDATE.get("available"):
                         raise ValueError("Оновлень немає – спочатку перевірте")
@@ -1724,6 +1731,32 @@ def run_tray(mon, cfg, url, srv):
     tray.run()
 
 
+def running_version(port):
+    """Версія копії, що вже працює на порту (None – не Power Monitor або не відповідає)."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3) as r:
+            d = json.load(r)
+        return str(d.get("version") or "0")  # v1.0 не повідомляє версію
+    except Exception:
+        return None
+
+
+def stop_other_instances(port):
+    """Зупиняє інші копії Power Monitor: спершу просить вийти, потім – примусово (Windows)."""
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/quit", data=b"{}", method="POST",
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=3).close()
+        return
+    except Exception:
+        pass  # старі версії не мають /api/quit
+    if sys.platform == "win32":
+        ps = ("Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*power_monitor.py*' "
+              f"-and $_.ProcessId -ne {os.getpid()} }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}")
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, timeout=30,
+                       creationflags=0x08000000)
+
+
 def run_web(open_browser=True, restart=False):
     import time
     from http.server import ThreadingHTTPServer
@@ -1739,6 +1772,18 @@ def run_web(open_browser=True, restart=False):
         except OSError:
             if restart:
                 time.sleep(0.5)
+    if srv is None and not restart:
+        other = running_version(port)
+        if other is not None and ver_tuple(other) < ver_tuple(__version__):
+            # працює старіша версія – зупиняємо її і запускаємося самі
+            log.info("Працює старіша версія %s – замінюю на %s", other, __version__)
+            stop_other_instances(port)
+            for attempt in range(40):
+                try:
+                    srv = ThreadingHTTPServer((cfg.get("web_host", "0.0.0.0"), port), None)
+                    break
+                except OSError:
+                    time.sleep(0.5)
     if srv is None:
         if restart:
             log.error("Після оновлення порт %s зайнятий – запуск скасовано", port)
