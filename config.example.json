@@ -1,0 +1,22 @@
+{
+  "office_name": "Офіс",
+  "poll_sec": 15,
+  "telegram_bot_token": "",
+  "telegram_chat_id": "",
+  "report_to": "boss@example.com; it@example.com",
+  "report_cc": "",
+  "report_weekday": 4,
+  "report_time": "17:00",
+  "report_mode": "send",
+  "slot_minutes": 15,
+  "monthly_report": true,
+  "gen_fuel_lph": 0.0,
+  "gen_service_interval_h": 100,
+  "gen_hours_at_start": 0.0,
+  "web_port": 8765,
+  "web_host": "0.0.0.0",
+  "web_password_hash": "",
+  "web_view_requires_password": false,
+  "open_browser_on_start": true,
+  "tray_icon": true
+}

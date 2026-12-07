@@ -1,0 +1,920 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Моніторинг світла</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%2316a34a'/%3E%3Cpath d='M13 3 6 13h5l-1 8 7-10h-5z' fill='white'/%3E%3C/svg%3E">
+<style>
+:root{
+  --bg:#f3f5f8; --card:#fff; --text:#0f172a; --muted:#64748b; --line:#e5e9f0;
+  --plan:#2f4b8a; --side:#0f1720; --side2:#16212c; --accent:#16a34a;
+  --grid:#22a55a; --outage:#8b939c; --gen:#f59a23; --unk:#dbe5f1;
+  --radius:16px; --shadow:0 1px 2px rgba(15,23,42,.04),0 4px 16px rgba(15,23,42,.06);
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{font-family:"Segoe UI Variable","Segoe UI",system-ui,-apple-system,Roboto,Arial,sans-serif;background:var(--bg);color:var(--text);font-size:14px}
+button,input,select{font:inherit;color:inherit}
+.app{display:grid;grid-template-columns:240px 1fr;min-height:100vh}
+
+/* ---------- sidebar */
+.side{background:linear-gradient(180deg,var(--side),var(--side2));color:#cbd5e1;display:flex;flex-direction:column;padding:22px 14px;position:sticky;top:0;height:100vh}
+.brand{display:flex;align-items:center;gap:12px;padding:4px 10px 26px}
+.brand .logo{width:40px;height:40px;border-radius:12px;background:linear-gradient(135deg,#16a34a,#4ade80);display:grid;place-items:center;box-shadow:0 6px 18px rgba(34,197,94,.35)}
+.brand b{display:block;color:#fff;font-size:16px;line-height:1.15}
+.brand small{color:#7b8a9c;font-size:12px}
+.nav a{display:flex;align-items:center;gap:12px;padding:11px 12px;border-radius:12px;color:#cbd5e1;text-decoration:none;margin-bottom:4px;transition:.15s}
+.nav a:hover{background:rgba(255,255,255,.06);color:#fff}
+.nav a.active{background:rgba(34,197,94,.14);color:#fff;box-shadow:inset 3px 0 0 #22c55e}
+.nav svg{width:20px;height:20px;flex:none;opacity:.9}
+.side .foot{margin-top:auto;border-top:1px solid rgba(255,255,255,.08);padding:14px 10px 0;font-size:12px;color:#7b8a9c}
+.side .foot .live{display:flex;align-items:center;gap:8px;color:#e2e8f0;font-weight:600;font-size:13px;margin-bottom:2px}
+.dot{width:8px;height:8px;border-radius:50%;background:#22c55e;box-shadow:0 0 0 0 rgba(34,197,94,.6);animation:pulse 2s infinite}
+.dot.off{background:#ef4444;animation:none}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.55)}70%{box-shadow:0 0 0 8px rgba(34,197,94,0)}100%{box-shadow:0 0 0 0 rgba(34,197,94,0)}}
+
+/* ---------- main */
+main{padding:26px 30px 40px;min-width:0}
+.top{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:20px;flex-wrap:wrap}
+.top h1{margin:0;font-size:26px;letter-spacing:-.02em}
+.top .sub{color:var(--muted);margin-top:4px}
+.chip{display:inline-flex;align-items:center;gap:8px;background:#fff;border:1px solid var(--line);border-radius:999px;padding:7px 14px;color:var(--muted);font-size:13px}
+.page{display:none;animation:fade .2s ease}
+.page.show{display:block}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1}}
+.card{background:var(--card);border-radius:var(--radius);box-shadow:var(--shadow);border:1px solid #edf0f4;padding:18px 20px}
+.card h3{margin:0 0 14px;font-size:15px;display:flex;align-items:center;gap:10px}
+.card h3 .right{margin-left:auto;display:flex;gap:8px}
+.grid{display:grid;gap:16px}
+.g3{grid-template-columns:repeat(3,1fr)}
+.g2{grid-template-columns:minmax(260px,1fr) 2fr}
+.mt{margin-top:16px}
+
+/* ---------- hero */
+.hero{position:relative;overflow:hidden;border-radius:20px;color:#fff;padding:24px 28px;display:flex;align-items:center;gap:24px;min-height:150px;transition:background .4s}
+.hero::after{content:"";position:absolute;right:-60px;bottom:-90px;width:420px;height:260px;border-radius:50%;background:rgba(255,255,255,.08)}
+.hero.GRID{background:linear-gradient(120deg,#15803d,#22c55e)}
+.hero.OUTAGE{background:linear-gradient(120deg,#1f2937,#4b5563)}
+.hero.GENERATOR{background:linear-gradient(120deg,#c2410c,#f59e0b)}
+.hero.UNKNOWN{background:linear-gradient(120deg,#475569,#94a3b8)}
+.hero .ic{width:84px;height:84px;border-radius:50%;border:3px solid rgba(255,255,255,.55);display:grid;place-items:center;background:rgba(255,255,255,.12);flex:none}
+.hero .ic svg{width:40px;height:40px}
+.hero .t{flex:1;min-width:0;z-index:1}
+.hero .t .lbl{font-size:34px;font-weight:700;letter-spacing:-.02em;line-height:1.1}
+.hero .t .desc{opacity:.9;margin-top:4px}
+.hero .t .pill{display:inline-flex;align-items:center;gap:6px;margin-top:12px;background:rgba(255,255,255,.18);border:1px solid rgba(255,255,255,.3);padding:5px 12px;border-radius:999px;font-size:12px;font-weight:600;letter-spacing:.03em;text-transform:uppercase}
+.hero .r{z-index:1;text-align:right;border-left:1px solid rgba(255,255,255,.25);padding-left:24px}
+.hero .r small{opacity:.85}
+.hero .r .timer{font-size:36px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.01em;margin:2px 0 10px}
+
+/* ---------- buttons */
+.btn{text-decoration:none;color:var(--text);display:inline-flex;align-items:center;gap:8px;border:1px solid var(--line);background:#fff;border-radius:10px;padding:8px 14px;cursor:pointer;font-weight:600;font-size:13px;transition:.15s;white-space:nowrap}
+.btn:hover{border-color:#cbd5e1;background:#f8fafc}
+.btn svg{width:16px;height:16px}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.primary:hover{background:#15803d}
+.btn.ghost{background:rgba(255,255,255,.16);border-color:rgba(255,255,255,.35);color:#fff}
+.btn.ghost:hover{background:rgba(255,255,255,.26)}
+.btn.gen-on{background:#fff;color:#c2410c;border-color:#fff}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+
+/* ---------- stat cards */
+.stat{display:flex;align-items:center;gap:16px}
+.stat .si{width:52px;height:52px;border-radius:14px;display:grid;place-items:center;flex:none}
+.stat .si svg{width:26px;height:26px}
+.stat .k{color:var(--muted);font-size:13px}
+.stat .v{font-size:24px;font-weight:700;letter-spacing:-.02em;margin-top:2px}
+.stat .v small{font-size:13px;color:var(--muted);font-weight:500}
+.s-grid .si{background:#dcfce7;color:#16a34a}
+.s-out .si{background:#f1f5f9;color:#475569}
+.s-gen .si{background:#ffedd5;color:#ea580c}
+
+/* ---------- kv */
+.kv{display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--line)}
+.kv:last-child{border:0}
+.kv svg{width:20px;height:20px;color:var(--muted);flex:none}
+.kv span{flex:1}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#f1f5f9;color:#475569}
+.badge::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.badge.ok{background:#dcfce7;color:#15803d}
+.badge.bad{background:#fee2e2;color:#b91c1c}
+.badge.warn{background:#ffedd5;color:#c2410c}
+
+/* ---------- timeline */
+.tl{display:flex;height:34px;border-radius:8px;overflow:hidden;background:#f1f5f9}
+.tl i{flex:1;min-width:0}
+.tl i.GRID{background:var(--grid)} .tl i.OUTAGE{background:var(--outage)} .tl i.GENERATOR{background:var(--gen)}
+.tl i.UNKNOWN{background:repeating-linear-gradient(45deg,var(--unk),var(--unk) 3px,#eef3f9 3px,#eef3f9 6px)}
+.tl i.FUT{background:transparent}
+.ticks{display:flex;justify-content:space-between;color:var(--muted);font-size:11px;margin-top:6px;font-variant-numeric:tabular-nums}
+.legend{display:flex;gap:18px;flex-wrap:wrap;color:var(--muted);font-size:12px;margin-top:12px}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.legend i{width:12px;height:12px;border-radius:3px;display:inline-block}
+
+/* ---------- tables */
+table{width:100%;border-collapse:collapse}
+th{text-align:left;font-weight:600;color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.04em;padding:10px 12px;background:#f8fafc;border-bottom:1px solid var(--line)}
+th:first-child{border-radius:10px 0 0 10px} th:last-child{border-radius:0 10px 10px 0}
+td{padding:11px 12px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+tr:last-child td{border-bottom:0}
+tbody tr:hover td{background:#fafbfd}
+.st{display:inline-flex;align-items:center;gap:9px;font-weight:600}
+.st i{width:10px;height:10px;border-radius:3px}
+.now{display:inline-block;background:#dcfce7;color:#15803d;font-weight:600;border-radius:999px;padding:2px 10px;font-size:12px}
+.note{color:var(--muted);font-size:12px}
+.iconbtn{border:0;background:transparent;cursor:pointer;color:var(--muted);padding:6px;border-radius:8px}
+.iconbtn:hover{background:#f1f5f9;color:var(--text)}
+.iconbtn svg{width:16px;height:16px;display:block}
+.empty{color:var(--muted);text-align:center;padding:30px}
+.toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}
+.toolbar label{color:var(--muted);font-size:13px}
+input[type=date],input[type=datetime-local],input[type=text],input[type=password],input[type=month],input[type=number],input[type=time],select{border:1px solid var(--line);border-radius:10px;padding:8px 10px;background:#fff;outline:none;min-width:0}
+input:focus,select:focus{border-color:#86efac;box-shadow:0 0 0 3px rgba(34,197,94,.15)}
+.seg{display:inline-flex;background:#eef1f5;border-radius:10px;padding:3px}
+.seg button{border:0;background:transparent;padding:6px 14px;border-radius:8px;cursor:pointer;font-weight:600;font-size:13px;color:var(--muted)}
+.seg button.on{background:#fff;color:var(--text);box-shadow:0 1px 3px rgba(0,0,0,.08)}
+
+/* ---------- stats rows */
+.days{display:grid;grid-template-columns:80px 1fr 90px;gap:6px 12px;align-items:center}
+.days .lab{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.days .tl{height:20px;border-radius:5px}
+.days .out{font-size:12px;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}
+
+/* ---------- reports / settings */
+.frame{width:100%;height:720px;border:1px solid var(--line);border-radius:12px;background:#fff}
+.form{display:grid;grid-template-columns:220px 1fr;gap:14px 18px;align-items:center;max-width:760px}
+.form label{color:var(--muted)}
+.form .hint{grid-column:2;color:var(--muted);font-size:12px;margin-top:-8px}
+.form h4{grid-column:1/-1;margin:12px 0 0;font-size:14px;border-top:1px solid var(--line);padding-top:16px}
+.form h4:first-child{border:0;padding-top:0;margin-top:0}
+.switch{position:relative;width:42px;height:24px;display:inline-block}
+.switch input{opacity:0;width:0;height:0}
+.switch span{position:absolute;inset:0;background:#cbd5e1;border-radius:999px;cursor:pointer;transition:.2s}
+.switch span::before{content:"";position:absolute;width:18px;height:18px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}
+.switch input:checked+span{background:var(--accent)}
+.switch input:checked+span::before{transform:translateX(18px)}
+
+/* ---------- modal & toast */
+.overlay{position:fixed;inset:0;background:rgba(15,23,42,.45);display:none;align-items:center;justify-content:center;z-index:50;backdrop-filter:blur(2px)}
+.overlay.show{display:flex}
+.modal{background:#fff;border-radius:18px;width:440px;max-width:94vw;padding:22px;box-shadow:0 20px 60px rgba(0,0,0,.25);animation:fade .15s}
+.modal h3{margin:0 0 4px;font-size:18px}
+.modal p{margin:0 0 16px;color:var(--muted);font-size:13px}
+.modal .f{display:grid;gap:6px;margin-bottom:12px}
+.modal .f label{font-size:12px;color:var(--muted);font-weight:600}
+.modal .opts{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
+.modal .opt{border:1.5px solid var(--line);border-radius:12px;padding:10px;cursor:pointer;display:flex;align-items:center;gap:8px;font-weight:600;font-size:13px}
+.modal .opt i{width:12px;height:12px;border-radius:3px}
+.modal .opt.on{border-color:var(--accent);background:#f0fdf4}
+.modal .acts{display:flex;justify-content:flex-end;gap:8px;margin-top:8px}
+.toast{position:fixed;right:24px;bottom:24px;background:#0f172a;color:#fff;padding:12px 18px;border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.25);opacity:0;transform:translateY(10px);transition:.25s;z-index:60;max-width:420px}
+.toast.show{opacity:1;transform:none}
+.toast.err{background:#b91c1c}
+.ro{background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;padding:10px 14px;border-radius:12px;margin-bottom:16px;font-size:13px;display:none}
+
+@media (max-width:1100px){.g3{grid-template-columns:1fr 1fr}.g2{grid-template-columns:1fr}}
+@media (max-width:760px){.app{grid-template-columns:1fr}.side{position:static;height:auto;flex-direction:row;align-items:center;overflow-x:auto;padding:10px}.brand{padding:0 10px 0 0}.brand div{display:none}.nav{display:flex}.nav a span{display:none}.side .foot{display:none}main{padding:16px}.g3{grid-template-columns:1fr}.hero{flex-wrap:wrap}.hero .r{border:0;padding:0;text-align:left}.form{grid-template-columns:1fr}.form .hint{grid-column:1}}
+
+.g4{grid-template-columns:repeat(4,1fr)}
+.big{font-size:24px;font-weight:700;letter-spacing:-.02em;margin-top:4px}
+.big small{font-size:13px;color:var(--muted);font-weight:500}
+.muted{color:var(--muted);font-size:13px}
+.progress{height:10px;background:#eef1f5;border-radius:999px;overflow:hidden;margin:12px 0 8px}
+.progress i{display:block;height:100%;background:var(--accent);border-radius:999px;transition:width .4s}
+.progress.soon i{background:#f59e0b}.progress.overdue i{background:#dc2626}
+.plan{display:flex;height:6px;margin-top:3px;border-radius:3px;overflow:hidden}
+.plan i{flex:1;min-width:0}.plan i.on{background:var(--plan)}
+.banner{display:none;align-items:center;gap:12px;padding:12px 16px;border-radius:14px;margin-bottom:16px;font-weight:600;font-size:13px}
+.banner a{color:inherit;margin-left:auto}
+.banner.soon{display:flex;background:#fff7ed;border:1px solid #fed7aa;color:#9a3412}
+.banner.overdue{display:flex;background:#fef2f2;border:1px solid #fecaca;color:#991b1b}
+.sched{display:grid;grid-template-columns:92px 1fr 170px 170px 34px;gap:10px 14px;align-items:center}
+.sched-head span{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;font-weight:600}
+.sched .day{font-size:13px;font-variant-numeric:tabular-nums;font-weight:600}
+.sched .day small{display:block;color:var(--muted);font-size:11px;font-weight:500}
+.sched .tl{height:16px;border-radius:4px}
+.sched .plan{height:8px}
+.sched .ptxt{font-size:12px;color:var(--muted)}
+.sched .res{text-align:right;font-size:12px;font-variant-numeric:tabular-nums;line-height:1.5}
+.bad{color:#dc2626;font-weight:600}.good{color:#15803d;font-weight:600}
+textarea{border:1px solid var(--line);border-radius:10px;padding:10px;width:100%;min-height:120px;font:inherit;resize:vertical;outline:none;background:#fff}
+textarea:focus{border-color:#86efac;box-shadow:0 0 0 3px rgba(34,197,94,.15)}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.login{position:fixed;inset:0;background:linear-gradient(135deg,#0f1720,#1d2b38);display:none;align-items:center;justify-content:center;z-index:80}
+.login.show{display:flex}
+.login .box{background:#fff;border-radius:20px;padding:30px;width:360px;max-width:92vw;text-align:center;box-shadow:0 30px 80px rgba(0,0,0,.4)}
+.login .box .logo{width:56px;height:56px;margin:0 auto 14px;border-radius:16px;background:linear-gradient(135deg,#16a34a,#4ade80);display:grid;place-items:center}
+.login input{width:100%;margin:16px 0 10px;padding:11px 12px}
+.login .btn{width:100%;justify-content:center;padding:11px}
+.login .err{color:#dc2626;font-size:13px;min-height:18px;margin-bottom:6px}
+.side .foot a{color:#94a3b8;font-size:12px;text-decoration:none;display:inline-block;margin-top:8px}
+.side .foot a:hover{color:#fff}
+.ver{color:#4b5a6b;font-size:11px;margin-top:6px}
+@media (max-width:1100px){.g4{grid-template-columns:1fr 1fr}.cols{grid-template-columns:1fr}.sched{grid-template-columns:80px 1fr 120px 34px}.sched .ptxt,.sched-head .ph{display:none}}
+.banner.upd{display:flex;background:#eff6ff;border:1px solid #bfdbfe;color:#1e40af}
+.banner .btn{margin-left:auto}
+.notes{white-space:pre-wrap;background:#f8fafc;border:1px solid var(--line);border-radius:10px;padding:12px;max-height:340px;overflow:auto;font-size:13px;margin-bottom:8px}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <div class="logo"><svg viewBox="0 0 24 24" width="22" height="22"><path d="M13 2 5 13.5h5.5L9.5 22 18 10.5h-5.5z" fill="#fff"/></svg></div>
+      <div><b>Моніторинг<br>світла</b><small id="office">Офіс</small></div>
+    </div>
+    <nav class="nav">
+      <a href="#overview" data-p="overview"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg><span>Огляд</span></a>
+      <a href="#journal" data-p="journal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="4" y="4" width="16" height="17" rx="2"/><path d="M8 2v4M16 2v4M8 11h8M8 15h5"/></svg><span>Журнал подій</span></a>
+      <a href="#stats" data-p="stats"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 20V12M10 20V7M15 20v-5M20 20V4"/></svg><span>Статистика</span></a>
+      <a href="#schedule" data-p="schedule"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4M8 14h3M8 17h6"/></svg><span>Графік ДТЕК</span></a>
+      <a href="#generator" data-p="generator"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="12" rx="2"/><path d="M7 7V5h4v2M13 10l-2 3h3l-2 3"/></svg><span>Генератор</span></a>
+      <a href="#reports" data-p="reports"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></svg><span>Звіти</span></a>
+      <a href="#settings" data-p="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span>Налаштування</span></a>
+    </nav>
+    <div class="foot">
+      <div class="live"><span class="dot" id="liveDot"></span><span id="liveTxt">Моніторинг активний</span></div>
+      <div id="pollTxt">Перевірка кожні 15 с</div>
+      <a href="#" id="loginLink" style="display:none">🔒 Увійти для редагування</a>
+      <a href="#" id="logoutBtn" style="display:none">Вийти з панелі</a>
+      <div class="ver" id="ver"></div>
+    </div>
+  </aside>
+
+  <main>
+    <div class="ro" id="ro"></div>
+    <div class="banner" id="updBanner"></div>
+    <div class="banner" id="genBanner"></div>
+
+    <!-- ================= ОГЛЯД ================= -->
+    <section class="page" id="p-overview">
+      <div class="top">
+        <div><h1>Огляд</h1><div class="sub" id="today">—</div></div>
+        <div class="chip"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5"/></svg>Оновлено: <b id="upd">—</b></div>
+      </div>
+
+      <div class="hero UNKNOWN" id="hero">
+        <div class="ic" id="heroIc"></div>
+        <div class="t">
+          <div class="lbl" id="heroLbl">Завантаження…</div>
+          <div class="desc" id="heroDesc"></div>
+          <div class="pill" id="heroPill"></div>
+        </div>
+        <div class="r">
+          <small>Тривалість поточного стану</small>
+          <div class="timer" id="timer">00:00:00</div>
+          <button class="btn ghost" id="genBtn" style="display:none"></button>
+        </div>
+      </div>
+
+      <div class="grid g3 mt">
+        <div class="card stat s-grid"><div class="si"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg></div><div><div class="k">Сьогодні зі світлом</div><div class="v" id="sGrid">—</div></div></div>
+        <div class="card stat s-out"><div class="si"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2v9M6.3 6.3a8 8 0 1 0 11.4 0"/></svg></div><div><div class="k">Без світла сьогодні</div><div class="v" id="sOut">—</div></div></div>
+        <div class="card stat s-gen"><div class="si"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="12" rx="2"/><path d="M7 7V5h4v2M13 10l-2 3h3l-2 3"/></svg></div><div><div class="k">Робота генератора</div><div class="v" id="sGen">—</div></div></div>
+      </div>
+
+      <div class="grid g2 mt">
+        <div class="card">
+          <h3>Поточний стан</h3>
+          <div class="kv"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M9 7V3M15 7V3M7 7h10v4a5 5 0 0 1-10 0zM12 16v5"/></svg><span>Зарядка ноутбука</span><b id="kvAc" class="badge">—</b></div>
+          <div class="kv"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="12" rx="2"/><path d="M13 10l-2 3h3l-2 3"/></svg><span>Генератор</span><b id="kvGen" class="badge">—</b></div>
+          <div class="kv"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>Остання зміна</span><b id="kvSince">—</b></div>
+          <div class="kv"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v16H4zM4 4l8 8 8-8"/></svg><span>Наступний звіт</span><b id="kvRep">—</b></div>
+        </div>
+        <div class="card">
+          <h3>Сьогодні по годинах</h3>
+          <div class="tl" id="tlToday"></div>
+          <div class="plan" id="planToday"></div>
+          <div class="ticks"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
+          <div class="legend" id="legend1"></div>
+        </div>
+      </div>
+
+      <div class="card mt">
+        <h3>Останні події
+          <span class="right">
+            <a class="btn" href="/export.csv"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>Експорт Excel</a>
+            <a class="btn" href="#journal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>Весь журнал</a>
+          </span>
+        </h3>
+        <table><thead><tr><th>Подія</th><th>Початок</th><th>Завершення</th><th>Тривалість</th></tr></thead><tbody id="recent"></tbody></table>
+      </div>
+    </section>
+
+    <!-- ================= ЖУРНАЛ ================= -->
+    <section class="page" id="p-journal">
+      <div class="top"><div><h1>Журнал подій</h1><div class="sub">Подвійний клік або ✎ – змінити запис. Ручні правки позначаються приміткою.</div></div></div>
+      <div class="card">
+        <div class="toolbar">
+          <label>З</label><input type="date" id="jFrom">
+          <label>по</label><input type="date" id="jTo">
+          <button class="btn" id="jShow">Показати</button>
+          <span style="flex:1"></span>
+          <a class="btn" href="/export.csv"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>Експорт</a>
+          <button class="btn primary edit-only" id="jAdd"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>Додати / виправити період</button>
+        </div>
+        <table><thead><tr><th>Стан</th><th>Початок</th><th>Кінець</th><th>Тривалість</th><th>Примітка</th><th></th></tr></thead><tbody id="jBody"></tbody></table>
+      </div>
+    </section>
+
+    <!-- ================= СТАТИСТИКА ================= -->
+    <section class="page" id="p-stats">
+      <div class="top">
+        <div><h1>Статистика</h1><div class="sub">Шкала по днях, крок 15 хв</div></div>
+        <div class="seg" id="sSeg"><button data-d="7" class="on">7 днів</button><button data-d="14">14 днів</button><button data-d="30">30 днів</button></div>
+      </div>
+      <div class="grid g3">
+        <div class="card stat s-grid"><div class="si"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg></div><div><div class="k">Зі світлом</div><div class="v" id="tGrid">—</div></div></div>
+        <div class="card stat s-out"><div class="si"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2v9M6.3 6.3a8 8 0 1 0 11.4 0"/></svg></div><div><div class="k">Без світла</div><div class="v" id="tOut">—</div></div></div>
+        <div class="card stat s-gen"><div class="si"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="12" rx="2"/><path d="M13 10l-2 3h3l-2 3"/></svg></div><div><div class="k">Генератор</div><div class="v" id="tGen">—</div></div></div>
+      </div>
+      <div class="card mt" id="cmpCard" style="display:none">
+        <h3>Порівняння з графіком ДТЕК <span class="note" style="font-weight:400">(лише дні, для яких внесено графік)</span></h3>
+        <div class="grid g4">
+          <div><div class="muted">За графіком</div><div class="big" id="cPlan">—</div></div>
+          <div><div class="muted">Фактично без мережі</div><div class="big" id="cAct">—</div></div>
+          <div><div class="muted">Поза графіком</div><div class="big bad" id="cUnpl">—</div></div>
+          <div><div class="muted">Світло було під час планового</div><div class="big good" id="cMiss">—</div></div>
+        </div>
+      </div>
+      <div class="card mt">
+        <h3>По днях</h3>
+        <div class="days" id="daysHead"><span></span><div class="ticks" style="margin:0"><span>00</span><span>03</span><span>06</span><span>09</span><span>12</span><span>15</span><span>18</span><span>21</span><span>24</span></div><span class="out">без світла</span></div>
+        <div class="days" id="days" style="margin-top:6px"></div>
+        <div class="legend" id="legend2"></div>
+      </div>
+    </section>
+
+    <!-- ================= ГРАФІК ДТЕК ================= -->
+    <section class="page" id="p-schedule">
+      <div class="top"><div><h1>Графік ДТЕК</h1><div class="sub">Внеси планові відключення – програма порівняє їх із фактом у панелі та звітах</div></div></div>
+      <div class="cols edit-only">
+        <div class="card">
+          <h3>Один графік на кілька днів</h3>
+          <div class="toolbar" style="margin-bottom:10px">
+            <label>З</label><input type="date" id="scFrom"><label>по</label><input type="date" id="scTo">
+          </div>
+          <input type="text" id="scText" placeholder="08:00-12:00, 18:00-22:00" style="width:100%">
+          <div class="toolbar" style="margin:12px 0 0">
+            <button class="btn primary" id="scSave">Зберегти</button>
+            <button class="btn" id="scClear">Очистити ці дні</button>
+          </div>
+          <div class="note" style="margin-top:10px">Формати: «8-12, 18-22», «08:00–12:00; 20:00–24:00», «з 14.30 до 16.00».</div>
+        </div>
+        <div class="card">
+          <h3>Вставити текстом (кілька днів)</h3>
+          <textarea id="scBulk" placeholder="08.12: 08:00-12:00, 18:00-22:00&#10;Вівторок 09.12&#10;00:00-04:00, 12:00-16:00"></textarea>
+          <div class="toolbar" style="margin:12px 0 0">
+            <button class="btn primary" id="scBulkSave">Розпізнати і зберегти</button>
+            <span class="note">Можна скопіювати повідомлення з Telegram-каналу ДТЕК – дата в рядку, час у тому ж або наступних рядках.</span>
+          </div>
+        </div>
+      </div>
+      <div class="card mt">
+        <h3>План і факт <span class="note" id="scRange" style="font-weight:400"></span>
+          <span class="right"><button class="btn" id="scPrev">← Тиждень</button><button class="btn" id="scNow">Сьогодні</button><button class="btn" id="scNext">Тиждень →</button></span>
+        </h3>
+        <div class="sched sched-head"><span>День</span><span>Смуга – факт, під нею – план ДТЕК</span><span class="ph">Планові години</span><span style="text-align:right">Результат</span><span></span></div>
+        <div class="sched" id="scList" style="margin-top:10px"></div>
+        <div class="legend" id="legend3"></div>
+        <div class="grid g4 mt" id="scSum"></div>
+      </div>
+    </section>
+
+    <!-- ================= ГЕНЕРАТОР ================= -->
+    <section class="page" id="p-generator">
+      <div class="top"><div><h1>Генератор</h1><div class="sub">Облік за мітками «Від генератора». Витрата пального й інтервал ТО – у Налаштуваннях</div></div>
+        <button class="btn primary edit-only" id="oilBtn">🛢 ТО виконано</button></div>
+      <div class="grid g4">
+        <div class="card"><div class="muted">Мотогодини всього</div><div class="big" id="gHours">—</div></div>
+        <div class="card"><div class="muted">Сьогодні</div><div class="big" id="gToday">—</div><div class="note" id="gTodayF"></div></div>
+        <div class="card"><div class="muted">За 7 днів</div><div class="big" id="gWeek">—</div><div class="note" id="gWeekF"></div></div>
+        <div class="card"><div class="muted">З початку місяця</div><div class="big" id="gMonth">—</div><div class="note" id="gMonthF"></div></div>
+      </div>
+      <div class="cols mt">
+        <div class="card">
+          <h3>Технічне обслуговування</h3>
+          <div id="gOilTxt" style="font-weight:600">—</div>
+          <div class="progress" id="gOilBar"><i style="width:0"></i></div>
+          <div class="note" id="gOilNote"></div>
+          <table class="mt"><thead><tr><th>Дата</th><th>Мотогодини</th><th>Що зроблено</th></tr></thead><tbody id="gOilHist"></tbody></table>
+        </div>
+        <div class="card">
+          <h3>Останні запуски</h3>
+          <table><thead><tr><th>Початок</th><th>Кінець</th><th>Тривалість</th><th>Пальне</th></tr></thead><tbody id="gRuns"></tbody></table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= ЗВІТИ ================= -->
+    <section class="page" id="p-reports">
+      <div class="top"><div><h1>Звіти</h1><div class="sub" id="repSub">Тижневий і місячний звіти надсилаються через Outlook автоматично</div></div></div>
+      <div class="card">
+        <div class="toolbar">
+          <div class="seg" id="rSeg"><button data-k="week" class="on">Тиждень</button><button data-k="month">Місяць</button></div>
+          <label id="rEndLab">що закінчується</label><input type="date" id="rEnd"><input type="month" id="rMonth" style="display:none">
+          <button class="btn" id="rLoad">Оновити</button>
+          <a class="btn" id="rOpen" target="_blank">Відкрити окремо</a>
+          <span style="flex:1"></span>
+          <span class="note" id="rStatus"></span>
+          <button class="btn primary edit-only" id="rSend"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/></svg>Надіслати зараз</button>
+        </div>
+        <iframe class="frame" id="rFrame" title="Звіт"></iframe>
+      </div>
+    </section>
+
+    <!-- ================= НАЛАШТУВАННЯ ================= -->
+    <section class="page" id="p-settings">
+      <div class="top"><div><h1>Налаштування</h1><div class="sub">Зберігаються в config.json, перезапуск не потрібен</div></div></div>
+      <div class="card">
+        <form class="form" id="cfgForm" onsubmit="return false">
+          <h4>Загальне</h4>
+          <label>Назва офісу</label><input type="text" name="office_name">
+          <label>Перевірка зарядки, с</label><input type="number" name="poll_sec" min="2" max="600">
+          <div class="hint">10–15 с – оптимально, ноут цього не відчуває</div>
+          <label>Відкривати панель при запуску</label><label class="switch"><input type="checkbox" name="open_browser_on_start"><span></span></label>
+          <label>Значок у треї</label><label class="switch"><input type="checkbox" name="tray_icon"><span></span></label>
+          <div class="hint">Зміна діє після перезапуску програми</div>
+          <h4>Звіти (Outlook)</h4>
+          <label>Кому</label><input type="text" name="report_to" placeholder="director@firma.ua; it@firma.ua">
+          <label>Копія</label><input type="text" name="report_cc">
+          <label>День розсилки</label><select name="report_weekday"><option value="0">Понеділок</option><option value="1">Вівторок</option><option value="2">Середа</option><option value="3">Четвер</option><option value="4">П'ятниця</option><option value="5">Субота</option><option value="6">Неділя</option></select>
+          <label>Час розсилки</label><input type="time" name="report_time">
+          <label>Режим</label><select name="report_mode"><option value="send">Надсилати одразу</option><option value="display">Відкривати лист у Outlook для перевірки</option></select>
+          <label>Місячний звіт</label><label class="switch"><input type="checkbox" name="monthly_report"><span></span></label>
+          <div class="hint">1-го числа о тій самій годині – зведення за минулий місяць</div>
+          <label>Крок шкали у звіті</label><select name="slot_minutes"><option>5</option><option>10</option><option>15</option><option>30</option><option>60</option></select>
+          <h4>Генератор</h4>
+          <label>Витрата пального, л/год</label><input type="number" name="gen_fuel_lph" min="0" step="0.1">
+          <div class="hint">0 – не рахувати пальне. Дивись у паспорті генератора (при ~50% навантаження)</div>
+          <label>ТО (заміна масла) кожні, мотогод.</label><input type="number" name="gen_service_interval_h" min="0" step="1">
+          <label>Мотогодини на старті обліку</label><input type="number" name="gen_hours_at_start" min="0" step="0.1">
+          <div class="hint">Показник лічильника генератора на момент, коли почали користуватися програмою</div>
+          <h4>Telegram (необов'язково)</h4>
+          <label>Bot token</label><input type="text" name="telegram_bot_token" autocomplete="off">
+          <label>Chat ID</label><input type="text" name="telegram_chat_id">
+          <span></span><div><button class="btn primary edit-only" id="cfgSave">Зберегти</button></div>
+        </form>
+      </div>
+      <div class="card mt edit-only">
+        <div class="form">
+          <h4>Доступ до панелі з інших ПК</h4>
+          <label>Пароль</label><div id="pwState">—</div>
+          <label>Новий пароль</label><input type="password" id="pwNew" autocomplete="new-password" placeholder="щонайменше 6 символів">
+          <span></span><div class="toolbar" style="margin:0"><button class="btn primary" id="pwSet">Встановити пароль</button><button class="btn" id="pwClear">Зняти пароль</button></div>
+          <div class="hint">Без пароля з інших комп'ютерів панель лише для перегляду. З паролем – після входу можна все змінювати. На самому ноутбуці пароль не потрібен.</div>
+          <label>Вимагати пароль і для перегляду</label><label class="switch"><input type="checkbox" id="viewPw"><span></span></label>
+        </div>
+      </div>
+      <div class="card mt">
+        <form class="form" id="updForm" onsubmit="return false">
+          <h4>Оновлення програми</h4>
+          <label>Встановлена версія</label><div><b id="uCur">—</b> <span class="note" id="uState"></span></div>
+          <label>Репозиторій GitHub</label><input type="text" name="update_repo" placeholder="логін/power-monitor">
+          <div class="hint">Програма бере останній Release з цього репозиторію</div>
+          <label>Токен (лише для приватного)</label><input type="password" name="update_token" autocomplete="off" placeholder="не потрібен для публічного репозиторію">
+          <label>Перевіряти автоматично</label><label class="switch"><input type="checkbox" name="update_auto_check"><span></span></label>
+          <div class="hint">Раз на 6 годин; встановлення – тільки після натискання кнопки</div>
+          <span></span><div class="toolbar" style="margin:0"><button class="btn edit-only" id="uSave">Зберегти</button><button class="btn" id="uCheck">Перевірити зараз</button><button class="btn primary edit-only" id="uInstall" style="display:none">Оновити</button></div>
+        </form>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- модальне вікно -->
+<div class="overlay" id="ov">
+  <div class="modal">
+    <h3>Виправити період</h3>
+    <p>Усе, що було записано в цьому проміжку, буде замінено вибраним станом.</p>
+    <div class="opts" id="mOpts"></div>
+    <div class="f"><label>Початок</label><input type="datetime-local" id="mStart" step="60"></div>
+    <div class="f"><label>Кінець</label><input type="datetime-local" id="mEnd" step="60"></div>
+    <div class="f"><label>Примітка</label><input type="text" id="mNote" value="виправлено вручну"></div>
+    <div class="acts"><button class="btn" id="mCancel">Скасувати</button><button class="btn primary" id="mSave">Зберегти</button></div>
+  </div>
+</div>
+<div class="overlay" id="ovOil">
+  <div class="modal">
+    <h3>ТО генератора виконано</h3>
+    <p>Лічильник «з останнього ТО» почнеться з нуля від вказаних мотогодин.</p>
+    <div class="f"><label>Мотогодини на момент ТО</label><input type="number" id="oHours" step="0.1" min="0"></div>
+    <div class="f"><label>Що зроблено</label><input type="text" id="oNote" value="заміна масла"></div>
+    <div class="acts"><button class="btn" data-close="ovOil">Скасувати</button><button class="btn primary" id="oSave">Зберегти</button></div>
+  </div>
+</div>
+<div class="overlay" id="ovUpd">
+  <div class="modal" style="width:560px">
+    <h3 id="unTitle">Нова версія</h3>
+    <p>Журнал, графік і налаштування збережуться. Перед заміною файлів робиться резервна копія (data/backup).</p>
+    <div class="notes" id="unNotes"></div>
+    <div class="acts"><a class="btn" id="unPage" target="_blank">На GitHub</a><button class="btn" data-close="ovUpd">Пізніше</button><button class="btn primary edit-only" id="unInstall">Оновити зараз</button></div>
+  </div>
+</div>
+<div class="login" id="login">
+  <div class="box">
+    <div class="logo"><svg viewBox="0 0 24 24" width="28" height="28"><path d="M13 2 5 13.5h5.5L9.5 22 18 10.5h-5.5z" fill="#fff"/></svg></div>
+    <h3 style="margin:0">Моніторинг світла</h3>
+    <div class="muted" style="margin-top:4px">Введіть пароль панелі</div>
+    <input type="password" id="lgPw" autocomplete="current-password" placeholder="Пароль">
+    <div class="err" id="lgErr"></div>
+    <button class="btn primary" id="lgBtn">Увійти</button>
+    <a href="#" id="lgCancel" class="muted" style="display:inline-block;margin-top:12px;font-size:12px">Скасувати</a>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const STATES = {
+  GRID:      {label:'Світло є',              color:'var(--grid)'},
+  OUTAGE:    {label:'Світла немає',          color:'var(--outage)'},
+  GENERATOR: {label:'Від генератора',        color:'var(--gen)'},
+  UNKNOWN:   {label:'Моніторинг не працював', color:'#a9bdd6'},
+};
+const ICONS = {
+  GRID:'<svg viewBox="0 0 24 24" fill="#fff"><path d="M13 2 4.5 14H11l-1 8 8.5-12H12z"/></svg>',
+  OUTAGE:'<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"><path d="M12 2v9M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>',
+  GENERATOR:'<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="12" rx="2"/><path d="M7 7V5h4v2M13 10l-2 3h3l-2 3"/></svg>',
+  UNKNOWN:'<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5v.5"/></svg>',
+};
+const HERO = {
+  GRID:{desc:'Електропостачання від мережі', pill:'Мережа працює'},
+  OUTAGE:{desc:'Немає напруги в мережі', pill:'Відключення'},
+  GENERATOR:{desc:'Офіс працює від генератора', pill:'Генератор'},
+  UNKNOWN:{desc:'Немає даних про стан мережі', pill:'Немає даних'},
+};
+const WD = ['неділя','понеділок','вівторок','середа','четвер','пʼятниця','субота'];
+const MON = ['січня','лютого','березня','квітня','травня','червня','липня','серпня','вересня','жовтня','листопада','грудня'];
+const WDS = ['Нд','Пн','Вт','Ср','Чт','Пт','Сб'];
+let S = null, canEdit = false, clockOffset = 0;
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pd = s => new Date(s);
+const two = n => String(n).padStart(2,'0');
+const hm = d => `${two(d.getHours())}:${two(d.getMinutes())}`;
+const dm = d => `${two(d.getDate())}.${two(d.getMonth()+1)}`;
+const ymd = d => `${d.getFullYear()}-${two(d.getMonth()+1)}-${two(d.getDate())}`;
+const local = d => `${ymd(d)}T${hm(d)}`;
+function fmtDur(sec){
+  sec = Math.max(0, Math.floor(sec)); const d = Math.floor(sec/86400), h = Math.floor(sec%86400/3600), m = Math.floor(sec%3600/60);
+  const p = []; if (d) p.push(d+' д'); if (h) p.push(h+' год'); if (m || !p.length) p.push(m+' хв'); return p.join(' ');
+}
+function shortWhen(d){ const n = new Date(); return ymd(d) === ymd(n) ? hm(d) : `${dm(d)} ${hm(d)}`; }
+function toast(msg, err){ const t = $('#toast'); t.textContent = msg; t.className = 'toast show' + (err ? ' err' : ''); clearTimeout(t._h); t._h = setTimeout(() => t.className = 'toast', 3500); }
+async function api(path, body){
+  const r = await fetch(path, body === undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  const ct = r.headers.get('content-type') || '';
+  const data = ct.includes('json') ? await r.json() : await r.text();
+  if (r.status === 401) { showLogin(true); throw new Error('Потрібен вхід'); }
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
+const fmtH = sec => (sec / 3600).toFixed(1).replace('.', ',') + ' год';
+const fmtL = l => (l ?? 0).toFixed(1).replace('.', ',') + ' л';
+function planStrip(el, plan, dayIso){
+  const d0 = new Date(dayIso + 'T00:00:00').getTime(), iv = plan.map(([a, b]) => [pd(a).getTime(), pd(b).getTime()]);
+  let h = '';
+  for (let k = 0; k < 96; k++){
+    const a = d0 + k * 9e5, b = a + 9e5;
+    let ov = 0; for (const [pa, pb] of iv) ov += Math.max(0, Math.min(b, pb) - Math.max(a, pa));
+    h += `<i class="${ov >= 4.5e5 ? 'on' : ''}"></i>`;
+  }
+  el.innerHTML = h;
+}
+function stDot(code){ return `<span class="st"><i style="background:${STATES[code].color}"></i>${STATES[code].label}</span>`; }
+function timeline(el, slots){
+  el.innerHTML = slots.map((c, i) => {
+    const a = i * 15, b = a + 15;
+    const tt = `${two(Math.floor(a/60))}:${two(a%60)}–${two(Math.floor(b/60)%24)}:${two(b%60)}`;
+    return c ? `<i class="${c}" title="${tt} · ${STATES[c].label}"></i>` : '<i class="FUT"></i>';
+  }).join('');
+}
+function legend(el, plan){
+  el.innerHTML = [['GRID','Світло є'],['OUTAGE','Немає світла'],['GENERATOR','Генератор'],['UNKNOWN','Немає даних']]
+    .map(([c,t]) => `<span><i class="${c}" style="background:${c==='UNKNOWN'?'repeating-linear-gradient(45deg,#dbe5f1,#dbe5f1 2px,#eef3f9 2px,#eef3f9 4px)':STATES[c].color}"></i>${t}</span>`).join('')
+    + (plan ? '<span><i style="background:var(--plan);height:6px"></i>За графіком ДТЕК</span>' : '');
+}
+
+/* ---------------- огляд */
+async function loadStatus(){
+  try {
+    S = await api('/api/status');
+    clockOffset = pd(S.now) - new Date();
+    $('#liveDot').className = 'dot'; $('#liveTxt').textContent = 'Моніторинг активний';
+  } catch(e){
+    $('#liveDot').className = 'dot off'; $('#liveTxt').textContent = 'Немає звʼязку з програмою'; return;
+  }
+  if (window._ver && window._ver !== S.version) { location.reload(); return; }
+  window._ver = S.version;
+  const A = S.auth; canEdit = A.can_edit;
+  renderUpdate(S.update);
+  document.querySelectorAll('.edit-only').forEach(b => b.style.display = canEdit ? '' : 'none');
+  $('#ro').style.display = canEdit ? 'none' : 'block';
+  $('#ro').textContent = A.password_set ? 'Режим перегляду. Щоб змінювати дані, увійдіть з паролем (меню зліва внизу).'
+                                        : 'Режим перегляду: змінювати дані можна лише на ноутбуці, де працює моніторинг.';
+  $('#loginLink').style.display = (!A.local && A.password_set && !A.logged_in) ? '' : 'none';
+  $('#logoutBtn').style.display = (!A.local && A.logged_in) ? '' : 'none';
+  $('#ver').textContent = 'Power Monitor ' + S.version;
+  const gb2 = $('#genBanner'), g = S.gen;
+  gb2.className = 'banner' + (g.level === 'ok' ? '' : ' ' + g.level);
+  gb2.innerHTML = g.level === 'overdue' ? `🛢 Генератору потрібне ТО (заміна масла) – перевищено інтервал <a href="#generator">Детальніше</a>`
+                : g.level === 'soon' ? `🛢 Скоро ТО генератора – залишилось ~${Math.max(0, g.left).toFixed(0)} мотогод. <a href="#generator">Детальніше</a>` : '';
+  $('#office').textContent = S.office;
+  $('#pollTxt').textContent = `Перевірка кожні ${S.poll_sec} с`;
+  const now = pd(S.now);
+  $('#today').textContent = `${WD[now.getDay()][0].toUpperCase()+WD[now.getDay()].slice(1)}, ${now.getDate()} ${MON[now.getMonth()]} ${now.getFullYear()}`;
+  $('#upd').textContent = now.toLocaleTimeString('uk-UA');
+
+  const st = S.state, since = pd(S.since);
+  $('#hero').className = 'hero ' + st;
+  $('#heroIc').innerHTML = ICONS[st];
+  $('#heroLbl').textContent = S.label;
+  $('#heroDesc').textContent = `${HERO[st].desc} · з ${shortWhen(since)}`;
+  $('#heroPill').textContent = HERO[st].pill;
+  const gb = $('#genBtn');
+  gb.style.display = canEdit ? '' : 'none';
+  gb.className = 'btn ' + (S.generator ? 'gen-on' : 'ghost');
+  gb.innerHTML = S.generator ? '■ Генератор вимкнули' : '▶ Увімкнули генератор';
+
+  $('#sGrid').textContent = fmtDur(S.today.GRID);
+  $('#sOut').innerHTML = `${fmtDur(S.today.OUTAGE)} <small>· ${S.today_outages} відкл.</small>`;
+  $('#sGen').textContent = fmtDur(S.today.GENERATOR);
+
+  $('#kvAc').className = 'badge ' + (S.ac === true ? 'ok' : S.ac === false ? 'bad' : '');
+  $('#kvAc').textContent = S.ac === true ? 'Підключена' : S.ac === false ? 'Відключена' : 'Невідомо';
+  $('#kvGen').className = 'badge ' + (S.generator ? 'warn' : '');
+  $('#kvGen').textContent = S.generator ? 'Працює' : 'Вимкнений';
+  $('#kvSince').textContent = shortWhen(since);
+  const nr = pd(S.next_report);
+  $('#kvRep').textContent = S.report_to ? `${WDS[nr.getDay()]} ${dm(nr)} ${hm(nr)}` : 'не налаштовано';
+
+  timeline($('#tlToday'), S.slots);
+  planStrip($('#planToday'), S.plan_today, ymd(now));
+  legend($('#legend1'), S.plan_today.length > 0);
+  $('#recent').innerHTML = S.recent.length ? S.recent.map(r => `<tr>
+      <td>${stDot(r.code)}${r.note ? ' <span class="note">*</span>' : ''}</td>
+      <td>${shortWhen(pd(r.start))}</td>
+      <td>${r.ongoing ? '<span class="now">зараз</span>' : shortWhen(pd(r.end))}</td>
+      <td>${fmtDur(r.dur)}</td></tr>`).join('') : '<tr><td colspan="4" class="empty">Подій ще немає</td></tr>';
+  if (S.send && S.send.time) $('#rStatus').textContent = (S.send.busy ? 'Надсилається… ' : '') + `Останнє надсилання ${shortWhen(pd(S.send.time))}: ${S.send.msg}`;
+  else if (S.send && S.send.busy) $('#rStatus').textContent = 'Надсилається…';
+}
+function tick(){
+  if (!S) return;
+  const sec = Math.max(0, (Date.now() + clockOffset - pd(S.since)) / 1000);
+  const h = Math.floor(sec/3600), m = Math.floor(sec%3600/60), s = Math.floor(sec%60);
+  $('#timer').textContent = `${two(h)}:${two(m)}:${two(s)}`;
+}
+$('#loginLink').onclick = e => { e.preventDefault(); showLogin(false); };
+$('#logoutBtn').onclick = async e => { e.preventDefault(); await api('/api/logout', {}); location.reload(); };
+let loginRequired = false;
+function showLogin(required){ loginRequired = required; $('#lgCancel').style.display = required ? 'none' : ''; $('#login').classList.add('show'); setTimeout(() => $('#lgPw').focus(), 50); }
+$('#lgCancel').onclick = e => { e.preventDefault(); $('#login').classList.remove('show'); };
+async function doLogin(){
+  try { await api('/api/login', {password:$('#lgPw').value}); $('#login').classList.remove('show'); $('#lgPw').value = ''; $('#lgErr').textContent = ''; await loadStatus(); route(); toast('Вхід виконано'); }
+  catch(e){ $('#lgErr').textContent = e.message; }
+}
+$('#lgBtn').onclick = doLogin;
+$('#lgPw').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
+$('#genBtn').onclick = async () => {
+  const on = !S.generator;
+  if (!confirm(on ? 'Позначити, що офіс працює від генератора?' : 'Генератор вимкнули? Стан визначатиметься за зарядкою.')) return;
+  try { await api('/api/generator', {on}); toast(on ? 'Позначено: генератор' : 'Генератор вимкнено'); loadStatus(); }
+  catch(e){ toast(e.message, true); }
+};
+
+/* ---------------- журнал */
+async function loadJournal(){
+  const rows = await api(`/api/intervals?from=${$('#jFrom').value}&to=${$('#jTo').value}`);
+  window._rows = rows;
+  $('#jBody').innerHTML = rows.length ? rows.map((r, i) => `<tr data-i="${i}">
+    <td>${stDot(r.code)}</td>
+    <td>${dm(pd(r.start))} ${hm(pd(r.start))}</td>
+    <td>${r.ongoing ? '<span class="now">зараз</span>' : dm(pd(r.end)) + ' ' + hm(pd(r.end))}</td>
+    <td>${fmtDur(r.dur)}</td>
+    <td class="note">${esc(r.note)}</td>
+    <td style="text-align:right">${canEdit ? `<button class="iconbtn" data-e="${i}" title="Змінити"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4z"/></svg></button>` : ''}</td>
+  </tr>`).join('') : '<tr><td colspan="6" class="empty">За цей період записів немає</td></tr>';
+}
+$('#jBody').addEventListener('click', e => { const b = e.target.closest('[data-e]'); if (b) editRow(window._rows[b.dataset.e]); });
+$('#jBody').addEventListener('dblclick', e => { const tr = e.target.closest('tr[data-i]'); if (tr && canEdit) editRow(window._rows[tr.dataset.i]); });
+$('#jShow').onclick = loadJournal;
+$('#jAdd').onclick = () => { const n = new Date(); openModal('OUTAGE', new Date(n - 3600e3), n); };
+function editRow(r){ openModal(r.code, pd(r.start), pd(r.end)); }
+
+/* ---------------- модальне вікно */
+let mState = 'OUTAGE';
+function openModal(code, a, b){
+  mState = code;
+  $('#mOpts').innerHTML = Object.entries(STATES).map(([c, v]) => `<div class="opt ${c===code?'on':''}" data-c="${c}"><i style="background:${v.color}"></i>${v.label}</div>`).join('');
+  $('#mStart').value = local(a); $('#mEnd').value = local(b); $('#mNote').value = 'виправлено вручну';
+  $('#ov').classList.add('show');
+}
+$('#mOpts').onclick = e => { const o = e.target.closest('.opt'); if (!o) return; mState = o.dataset.c; document.querySelectorAll('.opt').forEach(x => x.classList.toggle('on', x === o)); };
+$('#mCancel').onclick = () => $('#ov').classList.remove('show');
+$('#ov').onclick = e => { if (e.target.id === 'ov') $('#ov').classList.remove('show'); };
+$('#mSave').onclick = async () => {
+  try {
+    await api('/api/override', {state:mState, start:$('#mStart').value, end:$('#mEnd').value, note:$('#mNote').value});
+    $('#ov').classList.remove('show'); toast('Збережено'); loadJournal(); loadStatus();
+  } catch(e){ toast(e.message, true); }
+};
+
+/* ---------------- статистика */
+let sDays = 7;
+async function loadStats(){
+  const d = await api('/api/stats?days=' + sDays);
+  $('#tGrid').textContent = fmtDur(d.totals.GRID);
+  $('#tOut').innerHTML = `${fmtDur(d.totals.OUTAGE)} <small>· ${d.outages} відкл.</small>`;
+  $('#tGen').textContent = fmtDur(d.totals.GENERATOR);
+  $('#cmpCard').style.display = d.has_plan ? '' : 'none';
+  if (d.has_plan){ $('#cPlan').textContent = fmtDur(d.cmp.planned); $('#cAct').textContent = fmtDur(d.cmp.actual); $('#cUnpl').textContent = fmtDur(d.cmp.unplanned); $('#cMiss').textContent = fmtDur(d.cmp.missed); }
+  legend($('#legend2'), d.has_plan);
+  const box = $('#days'); box.innerHTML = '';
+  d.days.slice().reverse().forEach(day => {
+    const lab = document.createElement('span'); lab.className = 'lab'; lab.textContent = day.label;
+    const tl = document.createElement('div');
+    const bar = document.createElement('div'); bar.className = 'tl'; timeline(bar, day.slots); tl.append(bar);
+    if (day.plan.length){ const p = document.createElement('div'); p.className = 'plan'; planStrip(p, day.plan, day.date); tl.append(p); }
+    const out = document.createElement('span'); out.className = 'out'; out.textContent = day.totals.OUTAGE ? fmtDur(day.totals.OUTAGE) : '—';
+    box.append(lab, tl, out);
+  });
+}
+$('#sSeg').onclick = e => { const b = e.target.closest('button'); if (!b) return; sDays = +b.dataset.d; document.querySelectorAll('#sSeg button').forEach(x => x.classList.toggle('on', x === b)); loadStats(); };
+
+/* ---------------- звіти */
+let rKind = 'week';
+function loadReport(){
+  const url = rKind === 'month' ? '/api/report?type=month&month=' + $('#rMonth').value : '/api/report?end=' + $('#rEnd').value;
+  $('#rFrame').src = url; $('#rOpen').href = url;
+}
+$('#rSeg').onclick = e => { const b = e.target.closest('button'); if (!b) return; rKind = b.dataset.k;
+  document.querySelectorAll('#rSeg button').forEach(x => x.classList.toggle('on', x === b));
+  $('#rEnd').style.display = rKind === 'week' ? '' : 'none'; $('#rEndLab').style.display = rKind === 'week' ? '' : 'none';
+  $('#rMonth').style.display = rKind === 'month' ? '' : 'none'; loadReport(); };
+$('#rLoad').onclick = loadReport;
+$('#rSend').onclick = async () => {
+  if (!confirm('Надіслати звіт отримувачам з налаштувань?')) return;
+  try { await api('/api/report/send', rKind === 'month' ? {type:'month', month:$('#rMonth').value} : {end:$('#rEnd').value}); toast('Звіт надсилається через Outlook…'); setTimeout(loadStatus, 4000); }
+  catch(e){ toast(e.message, true); }
+};
+
+/* ---------------- налаштування */
+async function loadCfg(){
+  const c = await api('/api/config'); const f = $('#cfgForm');
+  const uf = $('#updForm');
+  for (const el of uf.elements){ if (!el.name || !(el.name in c)) continue; if (el.type === 'checkbox') el.checked = !!c[el.name]; else el.value = c[el.name] ?? ''; el.disabled = !canEdit; }
+  for (const [k, v] of Object.entries(c)){ const el = f.elements[k]; if (!el) continue; if (el.type === 'checkbox') el.checked = !!v; else el.value = v ?? ''; }
+  [...f.elements].forEach(el => { if (el.tagName !== 'BUTTON') el.disabled = !canEdit; });
+  const A = S ? S.auth : {password_set:false};
+  $('#pwState').innerHTML = A.password_set ? '<span class="badge ok">встановлено</span>' : '<span class="badge">не встановлено</span>';
+  $('#viewPw').checked = !!c.web_view_requires_password; $('#viewPw').disabled = !A.password_set;
+}
+$('#pwSet').onclick = async () => { try { await api('/api/password', {new:$('#pwNew').value}); $('#pwNew').value = ''; toast('Пароль встановлено'); await loadStatus(); loadCfg(); } catch(e){ toast(e.message, true); } };
+$('#pwClear').onclick = async () => { if (!confirm('Зняти пароль? З інших ПК панель буде лише для перегляду.')) return; try { await api('/api/password', {new:''}); await api('/api/config', {web_view_requires_password:false}); toast('Пароль знято'); await loadStatus(); loadCfg(); } catch(e){ toast(e.message, true); } };
+$('#viewPw').onchange = async e => { try { await api('/api/config', {web_view_requires_password:e.target.checked}); toast('Збережено'); } catch(err){ toast(err.message, true); e.target.checked = !e.target.checked; } };
+$('#cfgSave').onclick = async () => {
+  const f = $('#cfgForm'), data = {};
+  [...f.elements].forEach(el => { if (!el.name) return; data[el.name] = el.type === 'checkbox' ? el.checked : el.value; });
+  try { await api('/api/config', data); toast('Налаштування збережено'); loadStatus(); } catch(e){ toast(e.message, true); }
+};
+
+/* ---------------- графік ДТЕК */
+let scEnd = new Date();
+async function loadSchedule(){
+  const end = ymd(scEnd);
+  const [d, sch] = await Promise.all([api('/api/stats?days=7&end=' + end), api('/api/schedule')]);
+  const first = d.days[0].date, last = d.days[d.days.length - 1].date;
+  $('#scRange').textContent = `${dm(pd(first + 'T00:00'))} – ${dm(pd(last + 'T00:00'))}`;
+  legend($('#legend3'), true);
+  const box = $('#scList'); box.innerHTML = '';
+  d.days.slice().reverse().forEach(day => {
+    const p = sch[day.date] || [];
+    const lab = document.createElement('div'); lab.className = 'day'; lab.innerHTML = `${day.label.split(' ')[1]}<small>${day.label.split(' ')[0]}</small>`;
+    const bars = document.createElement('div');
+    const tl = document.createElement('div'); tl.className = 'tl'; timeline(tl, day.slots); bars.append(tl);
+    const ps = document.createElement('div'); ps.className = 'plan'; planStrip(ps, day.plan, day.date); bars.append(ps);
+    const txt = document.createElement('div'); txt.className = 'ptxt'; txt.textContent = p.length ? p.map(x => x.join('–')).join(', ') : 'графік не внесено';
+    const res = document.createElement('div'); res.className = 'res';
+    const c = day.cmp;
+    res.innerHTML = c ? `план ${fmtDur(c.planned)} · факт ${fmtDur(c.actual)}<br>${c.unplanned >= 60 ? `<span class="bad">поза графіком ${fmtDur(c.unplanned)}</span>` : '<span class="good">збіглося з графіком</span>'}`
+                      : `<span class="note">без світла ${fmtDur(day.totals.OUTAGE + day.totals.GENERATOR)}</span>`;
+    const ed = document.createElement('div');
+    if (canEdit) ed.innerHTML = `<button class="iconbtn" title="Змінити графік цього дня"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4z"/></svg></button>`;
+    ed.onclick = () => { $('#scFrom').value = $('#scTo').value = day.date; $('#scText').value = p.map(x => x.join('-')).join(', '); $('#scText').focus(); window.scrollTo({top:0, behavior:'smooth'}); };
+    box.append(lab, bars, txt, res, ed);
+  });
+  const c = d.cmp;
+  $('#scSum').innerHTML = c ? [['За графіком', fmtDur(c.planned), ''], ['Фактично без мережі', fmtDur(c.actual), ''], ['Поза графіком', fmtDur(c.unplanned), 'bad'], ['Світло було під час планового', fmtDur(c.missed), 'good']]
+      .map(([k, v, cl]) => `<div><div class="muted">${k}</div><div class="big ${cl}">${v}</div></div>`).join('') : '<div class="note" style="grid-column:1/-1">За цей тиждень графік не внесено – внеси його вище, і тут з’явиться порівняння.</div>';
+}
+async function saveRange(text){
+  try { const r = await api('/api/schedule', {date:$('#scFrom').value, to:$('#scTo').value || $('#scFrom').value, text});
+        toast(text ? `Графік збережено (${r.days} дн.)` : 'Графік очищено'); loadSchedule(); }
+  catch(e){ toast(e.message, true); }
+}
+$('#scSave').onclick = () => { if (!$('#scText').value.trim()) return toast('Введіть години, напр. 08:00-12:00', true); saveRange($('#scText').value); };
+$('#scClear').onclick = () => { if (confirm('Очистити графік за вибрані дні?')) saveRange(''); };
+$('#scBulkSave').onclick = async () => {
+  try { const r = await api('/api/schedule', {bulk:$('#scBulk').value}); toast(`Розпізнано і збережено днів: ${r.days}`); $('#scBulk').value = ''; loadSchedule(); }
+  catch(e){ toast(e.message, true); }
+};
+$('#scPrev').onclick = () => { scEnd = new Date(scEnd - 7 * 864e5); loadSchedule(); };
+$('#scNext').onclick = () => { const n = new Date(+scEnd + 7 * 864e5); scEnd = n > new Date() ? new Date() : n; loadSchedule(); };
+$('#scNow').onclick = () => { scEnd = new Date(); loadSchedule(); };
+
+/* ---------------- генератор */
+let G = null;
+async function loadGenerator(){
+  G = await api('/api/generator');
+  const f = G.fuel;
+  $('#gHours').innerHTML = `${G.hours.toFixed(1).replace('.', ',')} <small>мотогод.</small>`;
+  for (const [id, k] of [['gToday','today'],['gWeek','week'],['gMonth','month']]){
+    $('#' + id).textContent = fmtH(G.periods[k]);
+    $('#' + id + 'F').textContent = f ? `пальне ~${fmtL(f[k])}` : '';
+  }
+  const bar = $('#gOilBar');
+  if (G.interval){
+    const pct = Math.min(100, Math.max(0, G.since_service / G.interval * 100));
+    bar.className = 'progress ' + (G.level === 'ok' ? '' : G.level); bar.firstElementChild.style.width = pct + '%';
+    $('#gOilTxt').innerHTML = G.level === 'overdue' ? `<span class="bad">Потрібне ТО! Напрацювання ${G.since_service.toFixed(1)} з ${G.interval} мотогод.</span>`
+      : `До ТО залишилось ${G.left.toFixed(1).replace('.', ',')} мотогод. <span class="note">(напрацювання ${G.since_service.toFixed(1).replace('.', ',')} з ${G.interval})</span>`;
+  } else { bar.firstElementChild.style.width = '0'; $('#gOilTxt').textContent = 'Інтервал ТО не задано (Налаштування)'; }
+  $('#gOilNote').textContent = G.lph ? `Витрата: ${String(G.lph).replace('.', ',')} л/год · всього спалено ~${fmtL(f.total)}` : 'Щоб рахувати пальне, вкажи витрату л/год у Налаштуваннях';
+  $('#gOilHist').innerHTML = G.services.length ? G.services.map(s => `<tr><td>${dm(pd(s.date))}.${pd(s.date).getFullYear()}</td><td>${String(s.hours).replace('.', ',')}</td><td>${esc(s.note)}</td></tr>`).join('')
+    : '<tr><td colspan="3" class="empty">ТО ще не записували</td></tr>';
+  $('#gRuns').innerHTML = G.runs.length ? G.runs.map(r => `<tr><td>${shortWhen(pd(r.start))}</td><td>${shortWhen(pd(r.end))}</td><td>${fmtDur(r.dur)}</td><td>${G.lph ? '~' + fmtL(r.dur / 3600 * G.lph) : '—'}</td></tr>`).join('')
+    : '<tr><td colspan="4" class="empty">Генератор ще не запускали</td></tr>';
+}
+$('#oilBtn').onclick = () => { $('#oHours').value = G ? G.hours.toFixed(1) : ''; $('#ovOil').classList.add('show'); };
+$('#oSave').onclick = async () => {
+  try { await api('/api/generator/service', {hours:$('#oHours').value, note:$('#oNote').value}); $('#ovOil').classList.remove('show'); toast('ТО записано'); loadGenerator(); loadStatus(); }
+  catch(e){ toast(e.message, true); }
+};
+document.querySelectorAll('[data-close]').forEach(b => b.onclick = () => $('#' + b.dataset.close).classList.remove('show'));
+
+/* ---------------- оновлення */
+let U = null;
+function renderUpdate(u){
+  U = u;
+  const b = $('#updBanner');
+  if (u.busy){ b.className = 'banner upd'; b.innerHTML = `⏳ ${esc(u.msg)}`; }
+  else if (u.available){ b.className = 'banner upd'; b.innerHTML = `⬆️ Доступна нова версія <b>${esc(u.latest)}</b> (зараз ${esc(u.current)}) <button class="btn" id="updMore">Що нового</button>`; $('#updMore').onclick = showUpdate; }
+  else if (u.msg && u.msg.startsWith('Помилка')){ b.className = 'banner overdue'; b.textContent = u.msg; }
+  else b.className = 'banner';
+  $('#uCur').textContent = u.current;
+  $('#uState').innerHTML = u.busy ? esc(u.msg) : u.available ? `<span class="good">доступна ${esc(u.latest)}</span>`
+    : u.error ? `<span class="bad">${esc(u.error)}</span>` : u.checked ? `остання версія · перевірено ${shortWhen(pd(u.checked))}` : 'ще не перевірялось';
+  $('#uInstall').style.display = (u.available && canEdit && !u.busy) ? '' : 'none';
+}
+function showUpdate(){
+  $('#unTitle').textContent = `Версія ${U.latest}`;
+  $('#unNotes').textContent = (U.notes || 'Опис змін не вказано.').replace(/^#+\s*/gm, '').replace(/\*\*/g, '');
+  $('#unPage').href = U.page || '#'; $('#unPage').style.display = U.page ? '' : 'none';
+  $('#ovUpd').classList.add('show');
+}
+async function doInstall(){
+  if (!confirm(`Оновити програму до версії ${U.latest}? Вона перезапуститься (~10 с).`)) return;
+  try { await api('/api/update/install', {}); $('#ovUpd').classList.remove('show'); toast('Оновлюю… панель перезавантажиться сама'); loadStatus(); }
+  catch(e){ toast(e.message, true); }
+}
+$('#unInstall').onclick = doInstall;
+$('#uInstall').onclick = doInstall;
+$('#uCheck').onclick = async () => {
+  $('#uState').textContent = 'перевіряю…';
+  try { renderUpdate(await api('/api/update?check=1')); if (U.available) showUpdate(); else if (!U.error) toast('У вас остання версія'); }
+  catch(e){ toast(e.message, true); }
+};
+$('#uSave').onclick = async () => {
+  const f = $('#updForm'), data = {};
+  [...f.elements].forEach(el => { if (el.name) data[el.name] = el.type === 'checkbox' ? el.checked : el.value; });
+  try { await api('/api/config', data); toast('Збережено'); } catch(e){ toast(e.message, true); }
+};
+
+/* ---------------- навігація */
+const loaders = {journal:loadJournal, stats:loadStats, schedule:loadSchedule, generator:loadGenerator, reports:loadReport, settings:loadCfg};
+function route(){
+  const p = (location.hash || '#overview').slice(1);
+  const page = document.getElementById('p-' + p) ? p : 'overview';
+  document.querySelectorAll('.page').forEach(x => x.classList.toggle('show', x.id === 'p-' + page));
+  document.querySelectorAll('.nav a').forEach(a => a.classList.toggle('active', a.dataset.p === page));
+  if (loaders[page]) Promise.resolve().then(loaders[page]).catch(e => toast(e.message, true));
+}
+window.addEventListener('hashchange', route);
+document.addEventListener('keydown', e => { if (e.key === 'Escape') document.querySelectorAll('.overlay').forEach(o => o.classList.remove('show')); });
+
+(function init(){
+  const n = new Date();
+  $('#jTo').value = ymd(n); $('#jFrom').value = ymd(new Date(n - 6*864e5)); $('#rEnd').value = ymd(n);
+  const pm = new Date(n.getFullYear(), n.getMonth() - (n.getDate() < 3 ? 1 : 0), 1); $('#rMonth').value = `${pm.getFullYear()}-${two(pm.getMonth()+1)}`;
+  $('#scFrom').value = $('#scTo').value = ymd(new Date(+n + 864e5));
+  legend($('#legend1')); legend($('#legend2'));
+  loadStatus().then(route);
+  setInterval(loadStatus, 5000);
+  setInterval(tick, 1000);
+})();
+</script>
+</body>
+</html>

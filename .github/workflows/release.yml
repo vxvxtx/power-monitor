@@ -1,0 +1,28 @@
+# Автоматичний реліз: після `git push` тегу vX.Y.Z створюється GitHub Release
+# з описом із CHANGELOG.md. Програми в офісах побачать його і запропонують оновитись.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Перевірка версії і синтаксису
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          grep -q "__version__ = \"$V\"" power_monitor.py || { echo "::error::__version__ у power_monitor.py не дорівнює тегу $V"; exit 1; }
+          python3 -m py_compile power_monitor.py tray_win.py
+      - name: Опис змін із CHANGELOG
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          awk -v v="$V" '/^## /{p = (index($0, v) > 0); next} p' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "Power Monitor $V" > notes.md
+          cat notes.md
+      - name: Створення релізу
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --title "Power Monitor $GITHUB_REF_NAME" --notes-file notes.md

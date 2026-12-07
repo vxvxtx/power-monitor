@@ -1,0 +1,1795 @@
+# -*- coding: utf-8 -*-
+"""
+Power Monitor – моніторинг світла в офісі за станом зарядки ноутбука.
+
+Ноутбук живиться від звичайної розетки (НЕ від ДБЖ/EcoFlow):
+  зарядка є      -> «Світло є»
+  зарядки немає  -> «Світла немає»
+  кнопка «Генератор» -> ручна мітка «Від генератора»
+
+Можливості: веб-панель, значок у треї, журнал з ручним виправленням,
+порівняння з графіком ДТЕК, тижневий і місячний звіти через Outlook,
+облік генератора (мотогодини, пальне, ТО), Telegram, пароль на панель.
+Без сторонніх бібліотек – лише Python 3.8+.
+
+Запуск:  pythonw power_monitor.py              – моніторинг + панель + трей
+         pythonw power_monitor.py --no-browser – без автовідкриття панелі
+         python  power_monitor.py --report     – згенерувати тижневий звіт
+         python  power_monitor.py --make-icons – створити іконки (для інсталятора)
+"""
+import csv
+import ctypes
+import glob
+import hashlib
+import hmac
+import html as html_mod
+import json
+import logging
+import logging.handlers
+import os
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+import io
+import shutil
+from datetime import datetime, timedelta, time as dtime
+
+__version__ = "1.2.0"
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(APP_DIR, "data")
+WEB_DIR = os.path.join(APP_DIR, "web")
+ICON_DIR = os.path.join(DATA_DIR, "icons")
+INTERVALS_FILE = os.path.join(DATA_DIR, "intervals.csv")
+STATE_FILE = os.path.join(DATA_DIR, "state.json")
+SCHEDULE_FILE = os.path.join(DATA_DIR, "schedule.json")
+GEN_FILE = os.path.join(DATA_DIR, "generator.json")
+LOG_FILE = os.path.join(DATA_DIR, "app.log")
+CONFIG_FILE = os.path.join(APP_DIR, "config.json")
+
+POLL_SEC = 15            # як часто перевіряти зарядку (config.json -> poll_sec)
+CONFIRM_POLLS = 2        # скільки перевірок поспіль потрібно для зміни стану
+HEARTBEAT_GAP_SEC = 120  # якщо програма не працювала довше – «Моніторинг не працював»
+
+GRID, OUTAGE, GENERATOR, UNKNOWN = "GRID", "OUTAGE", "GENERATOR", "UNKNOWN"
+LABELS = {
+    GRID: "Світло є",
+    OUTAGE: "Світла немає",
+    GENERATOR: "Від генератора",
+    UNKNOWN: "Моніторинг не працював",
+}
+NO_GRID = (OUTAGE, GENERATOR)  # мережі немає (для порівняння з графіком)
+TIME_FMT = "%Y-%m-%d %H:%M:%S"
+WEEKDAYS_UA = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]
+MONTHS_UA = ["січень", "лютий", "березень", "квітень", "травень", "червень", "липень",
+             "серпень", "вересень", "жовтень", "листопад", "грудень"]
+
+DEFAULT_CONFIG = {
+    "office_name": "Офіс",
+    "poll_sec": 15,
+    "telegram_bot_token": "",
+    "telegram_chat_id": "",
+    # --- звіти через Outlook
+    "report_to": "",            # кому, через ; (напр. "boss@firma.ua; it@firma.ua")
+    "report_cc": "",
+    "report_weekday": 4,        # 0=Пн ... 4=Пт
+    "report_time": "17:00",
+    "report_mode": "send",      # "send" – надсилати, "display" – відкрити лист для перевірки
+    "slot_minutes": 15,         # крок шкали у тижневому звіті
+    "monthly_report": True,     # місячний звіт 1-го числа о report_time
+    # --- генератор
+    "gen_fuel_lph": 0.0,        # витрата пального, л/год (0 – не рахувати)
+    "gen_service_interval_h": 100,  # заміна масла кожні N мотогодин
+    "gen_hours_at_start": 0.0,  # мотогодини генератора на момент запуску моніторингу
+    # --- веб-панель
+    "web_port": 8765,
+    "web_host": "0.0.0.0",      # "127.0.0.1" – тільки з цього ноутбука
+    "web_password_hash": "",    # задається в панелі (Налаштування -> Пароль)
+    "web_view_requires_password": False,
+    "open_browser_on_start": True,
+    "tray_icon": True,
+    # --- оновлення з GitHub Releases
+    "update_repo": "",          # "логін/power-monitor"
+    "update_token": "",         # лише для приватного репозиторію (read-only токен)
+    "update_auto_check": True,  # перевіряти раз на 6 год
+}
+
+log = logging.getLogger("power_monitor")
+
+
+def setup_logging():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    h = logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=512_000, backupCount=2, encoding="utf-8")
+    h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(h)
+    log.setLevel(logging.INFO)
+
+
+# ---------------------------------------------------------------- живлення
+def ac_online():
+    """True – зарядка підключена, False – ні, None – не вдалося визначити."""
+    if sys.platform == "win32":
+        class SYSTEM_POWER_STATUS(ctypes.Structure):
+            _fields_ = [
+                ("ACLineStatus", ctypes.c_ubyte),
+                ("BatteryFlag", ctypes.c_ubyte),
+                ("BatteryLifePercent", ctypes.c_ubyte),
+                ("SystemStatusFlag", ctypes.c_ubyte),
+                ("BatteryLifeTime", ctypes.c_ulong),
+                ("BatteryFullLifeTime", ctypes.c_ulong),
+            ]
+        st = SYSTEM_POWER_STATUS()
+        if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(st)):
+            return None
+        return {0: False, 1: True}.get(st.ACLineStatus)
+    for path in glob.glob("/sys/class/power_supply/*"):  # Linux
+        try:
+            with open(os.path.join(path, "type")) as f:
+                if f.read().strip() != "Mains":
+                    continue
+            with open(os.path.join(path, "online")) as f:
+                return f.read().strip() == "1"
+        except OSError:
+            continue
+    try:
+        import psutil  # запасний варіант (macOS тощо)
+        b = psutil.sensors_battery()
+        return None if b is None else bool(b.power_plugged)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- утиліти
+def fmt_dur(seconds):
+    seconds = int(max(0, seconds))
+    d, rem = divmod(seconds, 86400)
+    h, rem = divmod(rem, 3600)
+    m = rem // 60
+    parts = []
+    if d:
+        parts.append(f"{d} д")
+    if h:
+        parts.append(f"{h} год")
+    if m or not parts:
+        parts.append(f"{m} хв")
+    return " ".join(parts)
+
+
+def fmt_hours(seconds):
+    return f"{seconds / 3600:.1f} год".replace(".", ",")
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    if os.path.exists(CONFIG_FILE):
+        cfg.update(load_json(CONFIG_FILE, {}))
+    cfg.pop("web_remote_edit", None)  # застарілий параметр v1.0
+    save_json(CONFIG_FILE, cfg)       # дописує нові параметри після оновлення
+    return cfg
+
+
+def send_telegram(cfg, text):
+    token, chat = cfg.get("telegram_bot_token"), cfg.get("telegram_chat_id")
+    if not token or not chat:
+        return
+
+    def worker():
+        try:
+            data = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
+            urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data=data, timeout=15)
+        except Exception as e:
+            log.warning("Telegram: %s", e)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def _overlap(a1, b1, a2, b2):
+    return max(0.0, (min(b1, b2) - max(a1, a2)).total_seconds())
+
+
+def day_start(dt):
+    return dt.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+# ---------------------------------------------------------------- ядро
+class Monitor:
+    def __init__(self, cfg, now=None):
+        self.cfg = cfg
+        os.makedirs(DATA_DIR, exist_ok=True)
+        self._ensure_csv()
+        now = now or datetime.now()
+        self.state = None
+        self.since = now
+        self.generator = False
+        self._pending = None
+        self._pending_count = 0
+        self._pending_since = None
+        self.last_report = None
+        self.last_monthly = None
+        self.last_ac = None
+        self._restore(now)
+
+    # --- файли
+    def _ensure_csv(self):
+        if not os.path.exists(INTERVALS_FILE):
+            with open(INTERVALS_FILE, "w", newline="", encoding="utf-8-sig") as f:
+                csv.writer(f, delimiter=";").writerow(
+                    ["Стан", "Початок", "Кінець", "Тривалість", "Хвилин", "Код", "Примітка"])
+
+    @staticmethod
+    def _csv_row(state, start, end, note=""):
+        secs = (end - start).total_seconds()
+        return [LABELS[state], start.strftime(TIME_FMT), end.strftime(TIME_FMT),
+                fmt_dur(secs), round(secs / 60, 1), state, note]
+
+    def _write_interval(self, state, start, end, note=""):
+        if end <= start:
+            return
+        with open(INTERVALS_FILE, "a", newline="", encoding="utf-8-sig") as f:
+            csv.writer(f, delimiter=";").writerow(self._csv_row(state, start, end, note))
+
+    def _save(self, now):
+        save_json(STATE_FILE, {
+            "state": self.state,
+            "since": self.since.strftime(TIME_FMT),
+            "last_seen": now.strftime(TIME_FMT),
+            "generator": self.generator,
+            "last_report": self.last_report,
+            "last_monthly": self.last_monthly,
+        })
+
+    def _restore(self, now):
+        s = load_json(STATE_FILE, None)
+        if not s:
+            return  # перший запуск
+        try:
+            state = s["state"]
+            since = datetime.strptime(s["since"], TIME_FMT)
+            last_seen = datetime.strptime(s["last_seen"], TIME_FMT)
+        except Exception:
+            return
+        self.generator = bool(s.get("generator", False))
+        self.last_report = s.get("last_report")
+        self.last_monthly = s.get("last_monthly")
+        if state is None:
+            return
+        if (now - last_seen).total_seconds() > HEARTBEAT_GAP_SEC:
+            # програма/ноут були вимкнені – чесно позначаємо «дірку»
+            self._write_interval(state, since, last_seen)
+            self._write_interval(UNKNOWN, last_seen, now)
+            self.state, self.since = None, now
+        else:
+            self.state, self.since = state, since
+
+    # --- логіка
+    def _detected_state(self, ac):
+        if self.generator:
+            return GENERATOR  # ручна мітка має пріоритет
+        return GRID if ac else OUTAGE
+
+    def _switch(self, new_state, at):
+        old_state, old_since = self.state, self.since
+        if old_state is not None:
+            self._write_interval(old_state, old_since, at)
+        self.state, self.since = new_state, at
+        self._notify(old_state, old_since, new_state, at)
+
+    def _notify(self, old, old_since, new, at):
+        if old is None:
+            return  # старт програми – не сповіщаємо
+        name = self.cfg.get("office_name", "Офіс")
+        t = at.strftime("%H:%M")
+        if new == OUTAGE:
+            msg = f"🔴 {name}: світло зникло о {t}"
+        elif new == GRID:
+            msg = f"🟢 {name}: світло з'явилося о {t}"
+        elif new == GENERATOR:
+            msg = f"🟡 {name}: працюємо від генератора з {t}"
+        else:
+            return
+        if old in (OUTAGE, GENERATOR):
+            msg += f"\n({LABELS[old].lower()} тривало {fmt_dur((at - old_since).total_seconds())})"
+        send_telegram(self.cfg, msg)
+
+    def tick(self, ac, now=None):
+        """Викликається кожні poll_sec секунд."""
+        now = now or datetime.now()
+        self.last_ac = ac
+        if ac is None and not self.generator:
+            self._save(now)  # не змогли прочитати – стан не чіпаємо
+            return
+        desired = self._detected_state(ac)
+        if self.state is None:
+            self._switch(desired, now)
+        elif desired != self.state:
+            if desired != self._pending:
+                self._pending, self._pending_count, self._pending_since = desired, 0, now
+            self._pending_count += 1
+            if self._pending_count >= CONFIRM_POLLS:
+                self._switch(desired, self._pending_since)
+                self._pending = None
+        else:
+            self._pending = None
+        self._save(now)
+
+    def set_generator(self, on, ac=None, now=None):
+        now = now or datetime.now()
+        if ac is not None:
+            self.last_ac = ac
+        self.generator = on
+        self._pending = None
+        if on:
+            self._switch(GENERATOR, now)
+        elif self.last_ac is not None:
+            self._switch(GRID if self.last_ac else OUTAGE, now)
+        self._save(now)
+
+    # --- читання журналу
+    def read_rows(self):
+        """[(код, початок, кінець, примітка)] з журналу, за часом."""
+        rows = []
+        try:
+            with open(INTERVALS_FILE, newline="", encoding="utf-8-sig") as f:
+                r = csv.reader(f, delimiter=";")
+                next(r, None)
+                for row in r:
+                    if len(row) >= 6 and row[5] in LABELS:
+                        try:
+                            rows.append((row[5], datetime.strptime(row[1], TIME_FMT),
+                                         datetime.strptime(row[2], TIME_FMT),
+                                         row[6] if len(row) > 6 else ""))
+                        except ValueError:
+                            continue
+        except OSError:
+            pass
+        rows.sort(key=lambda x: x[1])
+        return rows
+
+    def read_intervals(self):
+        return [(st, a, b) for st, a, b, _ in self.read_rows()]
+
+    def all_intervals(self, now=None):
+        """Закриті інтервали + поточний (відкритий) до now."""
+        now = now or datetime.now()
+        rows = self.read_intervals()
+        if self.state and now > self.since:
+            rows.append((self.state, self.since, now))
+        return rows
+
+    def all_rows_with_notes(self, now=None):
+        now = now or datetime.now()
+        rows = self.read_rows()
+        if self.state and now > self.since:
+            rows.append((self.state, self.since, now, ""))
+        return rows
+
+    # --- ручне виправлення
+    def override(self, state, a, b, note="виправлено вручну", now=None):
+        """Записати період [a, b) зі станом state, перекривши все, що там було."""
+        now = now or datetime.now()
+        if state not in LABELS:
+            raise ValueError("Невідомий стан")
+        b = min(b, now)
+        if b <= a:
+            raise ValueError("Кінець має бути пізніше за початок (і не в майбутньому)")
+        new = []
+        for st, ra, rb, nt in self.read_rows():
+            if rb <= a or ra >= b:
+                new.append((st, ra, rb, nt))
+                continue
+            if ra < a:
+                new.append((st, ra, a, nt))
+            if rb > b:
+                new.append((st, b, rb, nt))
+        new.append((state, a, b, note))
+        if self.state and b > self.since:  # перекриває поточний інтервал
+            if a > self.since:
+                new.append((self.state, self.since, a, ""))
+            self.since = now if b >= now - timedelta(seconds=1) else b
+        new.sort(key=lambda x: x[1])
+        merged = []
+        for r in new:
+            if merged and merged[-1][0] == r[0] and merged[-1][3] == r[3] and merged[-1][2] >= r[1]:
+                merged[-1] = (r[0], merged[-1][1], max(merged[-1][2], r[2]), r[3])
+            else:
+                merged.append(r)
+        tmp = INTERVALS_FILE + ".tmp"
+        with open(tmp, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, delimiter=";")
+            w.writerow(["Стан", "Початок", "Кінець", "Тривалість", "Хвилин", "Код", "Примітка"])
+            for st, ra, rb, nt in merged:
+                if rb > ra:
+                    w.writerow(self._csv_row(st, ra, rb, nt))
+        os.replace(tmp, INTERVALS_FILE)
+        self._save(now)
+        log.info("Ручне виправлення: %s %s – %s (%s)", state, a, b, note)
+
+
+# ---------------------------------------------------------------- статистика
+def day_totals(rows, d0, now):
+    """Секунди по станах за добу d0 (до now) і кількість відключень, що почалися в цю добу."""
+    d1 = min(d0 + timedelta(days=1), now)
+    acc = {GRID: 0.0, OUTAGE: 0.0, GENERATOR: 0.0, UNKNOWN: 0.0}
+    cnt = 0
+    for st, ra, rb in rows:
+        acc[st] += _overlap(d0, d1, ra, rb)
+        if st == OUTAGE and d0 <= ra < d0 + timedelta(days=1):
+            cnt += 1
+    if d1 > d0:
+        acc[UNKNOWN] += max(0.0, (d1 - d0).total_seconds() - sum(acc.values()))
+    return acc, cnt
+
+
+def dominant_state(rows, a, b, end):
+    """Переважний стан у проміжку [a, b) (None – майбутній час)."""
+    b = min(b, end)
+    if b <= a:
+        return None
+    acc = {GRID: 0.0, OUTAGE: 0.0, GENERATOR: 0.0, UNKNOWN: 0.0}
+    for st, ra, rb in rows:
+        if rb > a and ra < b:
+            acc[st] += _overlap(a, b, ra, rb)
+    acc[UNKNOWN] += max(0.0, (b - a).total_seconds() - sum(acc.values()))
+    return max(acc, key=acc.get)
+
+
+def day_slots(rows, d0, now, slot_min=15):
+    slot = timedelta(minutes=slot_min)
+    rel = [r for r in rows if r[2] > d0 and r[1] < d0 + timedelta(days=1)]
+    return [dominant_state(rel, d0 + slot * k, d0 + slot * (k + 1), now)
+            for k in range(1440 // slot_min)]
+
+
+def longest(rows, code, a, b):
+    best = None
+    for st, ra, rb in rows:
+        if st == code and rb > a and ra < b:
+            if best is None or (rb - ra) > (best[1] - best[0]):
+                best = (ra, rb)
+    return best
+
+
+# ---------------------------------------------------------------- графік ДТЕК
+_RANGE_RE = re.compile(
+    r"(?<![\d.])(\d{1,2})(?:[:.](\d{2}))?\s*(?:[-–—]|до)\s*(\d{1,2})(?:[:.](\d{2}))?(?![\d.])")
+_DATE_RE = re.compile(r"(?<![\d:.])(\d{1,2})[./](\d{1,2})(?:[./](\d{4}|\d{2}(?!\d)))?(?!\d)")
+
+
+def _find_date(line):
+    """Шукає дату (дд.мм[.рррр]) у рядку, не плутаючи її з часом «14.30-16.00»."""
+    for m in _DATE_RE.finditer(line):
+        d, mo = int(m[1]), int(m[2])
+        if not (1 <= d <= 31 and 1 <= mo <= 12):
+            continue
+        sep = line[m.start() + len(m[1])]
+        if sep == "." and not m[3] and re.match(
+                r"\s*(?:[-–—]|до\b)\s*\d{1,2}(?:[:.]\d{2})?(?![\d:.]|\s*(?:[-–—]|до\b))", line[m.end():]):
+            continue  # це початок інтервалу часу «12.10-14.20»
+        if re.search(r"(?:[-–—]|\bдо)\s*$", line[:m.start()]):
+            continue  # це кінець інтервалу часу
+        return m
+    return None
+
+
+def parse_ranges(text):
+    """'08:00-12:00, 18-22' -> [('08:00','12:00'), ('18:00','22:00')]"""
+    mins = []
+    for m in _RANGE_RE.finditer(text or ""):
+        h1, m1, h2, m2 = int(m[1]), int(m[2] or 0), int(m[3]), int(m[4] or 0)
+        if h1 > 24 or h2 > 24 or m1 > 59 or m2 > 59:
+            raise ValueError(f"Невірний час: {m[0]}")
+        a, b = h1 * 60 + m1, h2 * 60 + m2
+        if b == 0:
+            b = 1440
+        if a >= 1440 or b > 1440:
+            raise ValueError(f"Невірний час: {m[0]}")
+        if b <= a:
+            raise ValueError(f"Інтервал через північ ({m[0]}) розбийте на два дні: …-24:00 і 00:00-…")
+        mins.append((a, b))
+    mins.sort()
+    merged = []
+    for a, b in mins:
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return [(f"{a // 60:02d}:{a % 60:02d}", f"{b // 60:02d}:{b % 60:02d}") for a, b in merged]
+
+
+def parse_bulk_schedule(text, today=None):
+    """Кілька днів одним текстом, напр. скопійовано з Telegram ДТЕК:
+         08.12: 08:00-12:00, 18:00-22:00
+         Вівторок 09.12
+         00:00-04:00
+    -> {'2026-12-08': [...], '2026-12-09': [...]}"""
+    today = today or datetime.now().date()
+    out, cur = {}, None
+    for line in (text or "").splitlines():
+        m = _find_date(line)
+        if m:
+            d, mo = int(m[1]), int(m[2])
+            y = int(m[3]) if m[3] else today.year
+            if y < 100:
+                y += 2000
+            if not m[3] and mo < today.month - 6:
+                y += 1
+            try:
+                cur = datetime(y, mo, d).date().isoformat()
+            except ValueError:
+                raise ValueError(f"Невірна дата: {m[0].strip()}")
+            out.setdefault(cur, [])
+            line = line[:m.start()] + " " + line[m.end():]
+        rng = parse_ranges(line)
+        if rng:
+            if cur is None:
+                raise ValueError("Перед часом вкажіть дату, напр. «08.12: 08:00-12:00»")
+            out[cur] = parse_ranges(", ".join(f"{a}-{b}" for a, b in out[cur] + rng))
+    if not out:
+        raise ValueError("Не знайдено жодної дати з часом")
+    return out
+
+
+def load_schedule():
+    return load_json(SCHEDULE_FILE, {})
+
+
+def plan_intervals(schedule, d_from, d_to):
+    """Планові відключення як [(datetime, datetime)] для діб d_from..d_to включно."""
+    res = []
+    d = day_start(d_from)
+    while d <= d_to:
+        for a, b in schedule.get(d.date().isoformat(), []):
+            ha, ma = (int(x) for x in a.split(":"))
+            hb, mb = (int(x) for x in b.split(":"))
+            res.append((d + timedelta(hours=ha, minutes=ma), d + timedelta(hours=hb, minutes=mb)))
+        d += timedelta(days=1)
+    return res
+
+
+def compare_period(rows, plans, a, b):
+    """Порівняння факту з графіком у проміжку [a, b): секунди."""
+    planned = sum(_overlap(a, b, pa, pb) for pa, pb in plans)
+    actual = sum(_overlap(a, b, ra, rb) for st, ra, rb in rows if st in NO_GRID)
+    matched = sum(_overlap(max(a, pa), min(b, pb), ra, rb)
+                  for st, ra, rb in rows if st in NO_GRID for pa, pb in plans if pb > a and pa < b)
+    missed = sum(_overlap(max(a, pa), min(b, pb), ra, rb)
+                 for st, ra, rb in rows if st == GRID for pa, pb in plans if pb > a and pa < b)
+    return {"planned": planned, "actual": actual, "matched": matched,
+            "unplanned": max(0.0, actual - matched), "missed": missed}
+
+
+def compare_over(rows, schedule, a, b):
+    """Як compare_period, але лише за дні, для яких графік внесено. None – графіка немає."""
+    res = {"planned": 0.0, "actual": 0.0, "matched": 0.0, "unplanned": 0.0, "missed": 0.0}
+    days = 0
+    d0 = day_start(a)
+    while d0 < b:
+        d1 = d0 + timedelta(days=1)
+        if d0.date().isoformat() in schedule:
+            days += 1
+            c = compare_period(rows, plan_intervals(schedule, d0, d0), max(a, d0), min(b, d1))
+            for k in res:
+                res[k] += c[k]
+        d0 = d1
+    return res if days else None
+
+
+def event_vs_plan(plans, a, b, schedule=None):
+    if schedule is not None and a.date().isoformat() not in schedule \
+            and (b - timedelta(seconds=1)).date().isoformat() not in schedule:
+        return None
+    if not plans:
+        return None
+    total = (b - a).total_seconds()
+    if total <= 0:
+        return None
+    frac = sum(_overlap(a, b, pa, pb) for pa, pb in plans) / total
+    if frac >= 0.9:
+        return "за графіком"
+    if frac <= 0.1:
+        return "поза графіком"
+    return "частково"
+
+
+# ---------------------------------------------------------------- генератор
+def gen_load():
+    return load_json(GEN_FILE, {"services": [], "notified": None})
+
+
+def gen_info(rows, cfg, now):
+    run = sum((rb - ra).total_seconds() for st, ra, rb in rows if st == GENERATOR)
+    hours = float(cfg.get("gen_hours_at_start", 0) or 0) + run / 3600
+    data = gen_load()
+    services = data.get("services", [])
+    last = services[-1]["hours"] if services else 0.0
+    interval = float(cfg.get("gen_service_interval_h", 100) or 0)
+    since = hours - last
+    left = interval - since if interval else None
+    level = "ok"
+    if interval:
+        if left <= 0:
+            level = "overdue"
+        elif left <= max(10.0, interval * 0.1):
+            level = "soon"
+    lph = float(cfg.get("gen_fuel_lph", 0) or 0)
+    d0 = day_start(now)
+    m0 = d0.replace(day=1)
+
+    def gen_sec(a, b):
+        return sum(_overlap(a, b, ra, rb) for st, ra, rb in rows if st == GENERATOR)
+
+    periods = {"today": gen_sec(d0, now), "week": gen_sec(now - timedelta(days=7), now),
+               "month": gen_sec(m0, now), "total": run}
+    return {
+        "hours": hours, "since_service": since, "interval": interval, "left": left, "level": level,
+        "lph": lph, "periods": periods,
+        "fuel": {k: round(v / 3600 * lph, 1) for k, v in periods.items()} if lph else None,
+        "services": services[::-1],
+        "runs": [{"start": ra.strftime("%Y-%m-%dT%H:%M:%S"), "end": rb.strftime("%Y-%m-%dT%H:%M:%S"),
+                  "dur": (rb - ra).total_seconds()}
+                 for st, ra, rb in rows if st == GENERATOR][-30:][::-1],
+    }
+
+
+def gen_add_service(hours, note=""):
+    data = gen_load()
+    data.setdefault("services", []).append(
+        {"date": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), "hours": round(float(hours), 1),
+         "note": note or "заміна масла"})
+    data["notified"] = None
+    save_json(GEN_FILE, data)
+
+
+def gen_check_notify(rows, cfg, now):
+    info = gen_info(rows, cfg, now)
+    if info["level"] == "ok":
+        return
+    data = gen_load()
+    key = f"{info['level']}:{info['services'][0]['hours'] if info['services'] else 0}"
+    if data.get("notified") == key:
+        return
+    data["notified"] = key
+    save_json(GEN_FILE, data)
+    name = cfg.get("office_name", "Офіс")
+    if info["level"] == "overdue":
+        send_telegram(cfg, f"🛢 {name}: генератору ПОТРІБНЕ ТО (заміна масла) – "
+                           f"напрацювання {info['since_service']:.0f} мотогод. з останнього ТО")
+    else:
+        send_telegram(cfg, f"🛢 {name}: скоро ТО генератора – залишилось ~{info['left']:.0f} мотогод.")
+
+
+# ---------------------------------------------------------------- звіти (HTML для Outlook)
+REPORT_COLORS = {
+    GRID: "#ffffff",       # світло є – білий
+    OUTAGE: "#8c8c8c",     # без світла – сірий
+    GENERATOR: "#f59a23",  # генератор – оранжевий
+    UNKNOWN: "#dce8f5",    # немає даних
+}
+PLAN_COLOR = "#2f4b8a"    # смужка «за графіком ДТЕК»
+_TH = 'style="padding:4px 10px;border:1px solid #bbb;background:#f0f0f0;font-size:12px;"'
+_TD = 'style="padding:4px 10px;border:1px solid #bbb;text-align:center;font-size:12px;"'
+
+
+def grid_html(rows, d_first, ndays, end, slot_min, plans=None):
+    """Шкала по днях. Сусідні однакові клітинки в межах години об'єднуються (colspan),
+    тож лист компактний і нормально виглядає в Outlook."""
+    slot = timedelta(minutes=slot_min)
+    sph = max(1, 60 // slot_min)
+    td = "padding:0;font-size:1px;line-height:{h}px;height:{h}px;"
+    hdr = ['<tr><td style="padding:2px 8px;"></td>'] + [
+        f'<td colspan="{sph}" style="font-size:10px;color:#555;text-align:left;'
+        f'padding:0 0 2px 2px;border-left:1px solid #bbb;">{h}</td>' for h in range(24)] + ["</tr>"]
+    out = hdr
+    for i in range(ndays):
+        d0 = d_first + timedelta(days=i)
+        rel = [r for r in rows if r[2] > d0 and r[1] < d0 + timedelta(days=1)]
+        cells = [f'<td style="padding:0 8px;font-size:12px;white-space:nowrap;'
+                 f'font-family:Segoe UI,Arial;border-top:1px solid #bbb;">'
+                 f'{WEEKDAYS_UA[d0.weekday()]} {d0:%d.%m}</td>']
+        plan_cells = ['<td style="padding:0;"></td>']
+        day_plans = [p for p in (plans or []) if p[1] > d0 and p[0] < d0 + timedelta(days=1)]
+        for h in range(24):
+            states, pflags = [], []
+            for k in range(sph):
+                a = d0 + timedelta(hours=h) + slot * k
+                states.append(dominant_state(rel, a, a + slot, end) or UNKNOWN)
+                pflags.append(sum(_overlap(a, a + slot, pa, pb) for pa, pb in day_plans)
+                              >= slot.total_seconds() / 2)
+            for seq, color_of, height, target in ((states, REPORT_COLORS.get, 22, cells),
+                                                  (pflags, lambda f: PLAN_COLOR if f else "#ffffff", 5,
+                                                   plan_cells)):
+                k = 0
+                while k < sph:
+                    j = k
+                    while j + 1 < sph and seq[j + 1] == seq[k]:
+                        j += 1
+                    border = "border-left:1px solid #bbb;" if k == 0 else ""
+                    top = "border-top:1px solid #bbb;" if target is cells else ""
+                    span = f' colspan="{j - k + 1}"' if j > k else ""
+                    target.append(f'<td{span} style="{td.format(h=height)}background:{color_of(seq[k])};'
+                                  f'{border}{top}">&nbsp;</td>')
+                    k = j + 1
+        out.append(f'<tr>{"".join(cells)}</tr>')
+        if day_plans:
+            out.append(f'<tr>{"".join(plan_cells)}</tr>')
+    return ('<table cellspacing="0" cellpadding="0" style="border-collapse:collapse;border:1px solid #999;">'
+            + "".join(out) + "</table>")
+
+
+def legend_html(with_plan):
+    items = [(REPORT_COLORS[GRID], "світло є"), (REPORT_COLORS[OUTAGE], "немає світла"),
+             (REPORT_COLORS[GENERATOR], "генератор"), (REPORT_COLORS[UNKNOWN], "немає даних")]
+    if with_plan:
+        items.append((PLAN_COLOR, "відключення за графіком ДТЕК (смужка під днем)"))
+    return "".join(
+        f'<span style="display:inline-block;margin-right:16px;font-size:12px;">'
+        f'<span style="display:inline-block;width:14px;height:14px;background:{c};border:1px solid #999;'
+        f'vertical-align:middle;"></span> {t}</span>' for c, t in items)
+
+
+def gen_block_html(info):
+    if not info or (info["periods"]["total"] == 0 and not info["services"]):
+        return ""
+    color = {"ok": "#2e7d32", "soon": "#c77700", "overdue": "#c62828"}[info["level"]]
+    status = {"ok": "у нормі", "soon": "скоро ТО", "overdue": "потрібне ТО!"}[info["level"]]
+    left = f", до ТО {info['left']:.0f} мотогод." if info["left"] is not None and info["left"] > 0 else ""
+    num = lambda x: f"{x:.1f}".replace(".", ",")
+    return (f'<h3 style="margin:18px 0 6px 0;">Генератор</h3><p style="margin:0;font-size:13px;">'
+            f'Мотогодини: <b>{num(info["hours"])}</b>, з останнього ТО: {num(info["since_service"])}{left} – '
+            f'<b style="color:{color};">{status}</b></p>')
+
+
+def _report_shell(title, period, body):
+    return f"""<html><head><meta charset="utf-8"></head>
+<body style="font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#222;">
+<h2 style="margin:0 0 4px 0;">{title}</h2>
+<div style="color:#555;margin-bottom:12px;">{period}</div>
+{body}
+<p style="color:#888;font-size:11px;margin-top:16px;">Автоматичний звіт системи моніторингу світла (Power Monitor {__version__}).
+«Немає даних» – моніторинг не працював. * – період уточнено вручну. Детальний журнал – у вкладенні (CSV, Excel).</p>
+</body></html>"""
+
+
+def _write_report_csv(path, rows, notes, start, end):
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f, delimiter=";")
+        w.writerow(["Стан", "Початок", "Кінець", "Тривалість", "Хвилин", "Примітка"])
+        for st, a, b in rows:
+            a2, b2 = max(a, start), min(b, end)
+            secs = (b2 - a2).total_seconds()
+            w.writerow([LABELS[st], a2.strftime(TIME_FMT), b2.strftime(TIME_FMT),
+                        fmt_dur(secs), round(secs / 60, 1), notes.get((a, b), "")])
+
+
+def build_report(mon, cfg, end=None):
+    """Тижневий звіт: (subject, html, csv_path) за 7 днів, що закінчуються end."""
+    end = end or datetime.now()
+    start = datetime.combine(end.date() - timedelta(days=6), dtime(0, 0))
+    all_rows = mon.all_intervals(end)
+    rows = [r for r in all_rows if r[2] > start and r[1] < end]
+    notes = {(a, b): nt for st, a, b, nt in mon.read_rows() if nt}
+    schedule = load_schedule()
+    plans = plan_intervals(schedule, start, end)
+    cmp_tot = compare_over(rows, schedule, start, end)
+    has_plan = cmp_tot is not None
+    office = html_mod.escape(cfg.get("office_name", "Офіс"))
+
+    day_rows, totals, total_cnt = [], {GRID: 0.0, OUTAGE: 0.0, GENERATOR: 0.0, UNKNOWN: 0.0}, 0
+    for i in range(7):
+        d0 = start + timedelta(days=i)
+        acc, cnt = day_totals(rows, d0, end)
+        for k in totals:
+            totals[k] += acc[k]
+        total_cnt += cnt
+        cmp = compare_over(rows, schedule, d0, min(d0 + timedelta(days=1), end)) if has_plan else None
+        day_rows.append((f"{WEEKDAYS_UA[d0.weekday()]} {d0:%d.%m}", acc, cnt, cmp))
+
+    def srow(label, acc, cnt, cmp, bold=False):
+        b1, b2 = ("<b>", "</b>") if bold else ("", "")
+        cells = [label, fmt_dur(acc[GRID]), fmt_dur(acc[OUTAGE]), fmt_dur(acc[GENERATOR]), str(cnt)]
+        if has_plan:
+            cells += [fmt_dur(cmp["planned"]), fmt_dur(cmp["unplanned"])] if cmp else ["—", "—"]
+        cells.append(fmt_dur(acc[UNKNOWN]))
+        return "<tr>" + "".join(f"<td {_TD}>{b1}{c}{b2}</td>" for c in cells) + "</tr>"
+
+    heads = ["День", "Світло є", "Без світла", "Генератор", "Відключень"]
+    if has_plan:
+        heads += ["За графіком ДТЕК", "Поза графіком"]
+    heads.append("Немає даних")
+    summary = (f'<table cellspacing="0" style="border-collapse:collapse;"><tr>'
+               + "".join(f"<th {_TH}>{h}</th>" for h in heads) + "</tr>"
+               + "".join(srow(*r) for r in day_rows) + srow("Разом", totals, total_cnt, cmp_tot, True)
+               + "</table>")
+
+    events = [r for r in rows if r[0] in NO_GRID]
+    ev_heads = ["№", "Подія", "Початок", "Кінець", "Тривалість"] + (["Графік ДТЕК"] if has_plan else [])
+    ev_rows = []
+    for n, (st, a, b) in enumerate(events, 1):
+        ongoing = st == mon.state and a == mon.since
+        cells = [str(n), LABELS[st] + (" *" if (a, b) in notes else ""),
+                 f"{WEEKDAYS_UA[a.weekday()]} {a:%d.%m %H:%M}",
+                 "триває" if ongoing else f"{b:%d.%m %H:%M}", fmt_dur((b - a).total_seconds())]
+        if has_plan:
+            v = event_vs_plan(plans, a, b, schedule) or "—"
+            color = {"поза графіком": "#c62828", "частково": "#c77700"}.get(v, "#222")
+            cells.append(f'<span style="color:{color};">{v}</span>')
+        ev_rows.append("<tr>" + "".join(f"<td {_TD}>{c}</td>" for c in cells) + "</tr>")
+    ev_html = (f'<table cellspacing="0" style="border-collapse:collapse;"><tr>'
+               + "".join(f"<th {_TH}>{h}</th>" for h in ev_heads) + "</tr>"
+               + ("".join(ev_rows) or f'<tr><td {_TD} colspan="{len(ev_heads)}">Відключень не було</td></tr>')
+               + "</table>")
+
+    ginfo = gen_info(all_rows, cfg, end)
+    fuel = ""
+    if ginfo["lph"] and totals[GENERATOR]:
+        fuel = f" (пальне ~{totals[GENERATOR] / 3600 * ginfo['lph']:.1f} л)".replace(".", ",")
+    key = (f'<p style="margin:0 0 6px 0;"><b>Без світла за тиждень: {fmt_dur(totals[OUTAGE] + totals[GENERATOR])}</b> '
+           f'({total_cnt} відкл.), з них від генератора: {fmt_dur(totals[GENERATOR])}{fuel}')
+    if has_plan:
+        key += (f'<br>За графіком ДТЕК: {fmt_dur(cmp_tot["planned"])}, '
+                f'<b style="color:#c62828;">поза графіком: {fmt_dur(cmp_tot["unplanned"])}</b>, '
+                f'світло було під час планового відключення: {fmt_dur(cmp_tot["missed"])}')
+    key += "</p>"
+
+    body = (key + f'<div style="margin:8px 0 6px 0;">{legend_html(has_plan)}</div>'
+            + grid_html(rows, start, 7, end, int(cfg.get("slot_minutes", 15)), plans)
+            + '<h3 style="margin:18px 0 6px 0;">Підсумок по днях</h3>' + summary
+            + '<h3 style="margin:18px 0 6px 0;">Відключення та робота генератора</h3>' + ev_html
+            + gen_block_html(ginfo))
+    html = _report_shell(f"Звіт про електропостачання – {office}",
+                         f"Період: {start:%d.%m.%Y} – {end:%d.%m.%Y %H:%M}", body)
+    csv_path = os.path.join(DATA_DIR, f"report_{end:%Y-%m-%d}.csv")
+    _write_report_csv(csv_path, rows, notes, start, end)
+    subject = f"Звіт про світло – {cfg.get('office_name', 'Офіс')} – {start:%d.%m}–{end:%d.%m.%Y}"
+    return subject, html, csv_path
+
+
+def build_monthly_report(mon, cfg, year, month):
+    """Місячний звіт за календарний місяць."""
+    start = datetime(year, month, 1)
+    nxt = datetime(year + (month == 12), month % 12 + 1, 1)
+    end = min(nxt, datetime.now())
+    ndays = (nxt - start).days
+    all_rows = mon.all_intervals(datetime.now())
+    rows = [r for r in all_rows if r[2] > start and r[1] < end]
+    notes = {(a, b): nt for st, a, b, nt in mon.read_rows() if nt}
+    schedule = load_schedule()
+    plans = plan_intervals(schedule, start, nxt - timedelta(days=1))
+    cmp_tot = compare_over(rows, schedule, start, end)
+    has_plan = cmp_tot is not None
+    office = html_mod.escape(cfg.get("office_name", "Офіс"))
+    mname = f"{MONTHS_UA[month - 1]} {year}"
+
+    totals, total_cnt, day_rows = {GRID: 0.0, OUTAGE: 0.0, GENERATOR: 0.0, UNKNOWN: 0.0}, 0, []
+    worst_day = None
+    for i in range(ndays):
+        d0 = start + timedelta(days=i)
+        if d0 >= end:
+            break
+        acc, cnt = day_totals(rows, d0, end)
+        for k in totals:
+            totals[k] += acc[k]
+        total_cnt += cnt
+        nog = acc[OUTAGE] + acc[GENERATOR]
+        if worst_day is None or nog > worst_day[1]:
+            worst_day = (d0, nog)
+        cmp = compare_over(rows, schedule, d0, min(d0 + timedelta(days=1), end)) if has_plan else None
+        day_rows.append((d0, acc, cnt, cmp))
+    lo = longest(rows, OUTAGE, start, end)
+    lph = float(cfg.get("gen_fuel_lph", 0) or 0)
+
+    kv = [("Без світла (мережі немає)", fmt_dur(totals[OUTAGE] + totals[GENERATOR])),
+          ("Відключень", str(total_cnt)),
+          ("Робота генератора", fmt_dur(totals[GENERATOR])
+           + (f" (~{totals[GENERATOR] / 3600 * lph:.0f} л пального)" if lph else "")),
+          ("Найдовше відключення", f"{fmt_dur((lo[1] - lo[0]).total_seconds())} "
+                                   f"({lo[0]:%d.%m %H:%M} – {lo[1]:%d.%m %H:%M})" if lo else "—"),
+          ("Найважчий день", f"{worst_day[0]:%d.%m} – {fmt_dur(worst_day[1])} без мережі" if worst_day else "—")]
+    if has_plan:
+        kv += [("За графіком ДТЕК", fmt_dur(cmp_tot["planned"])),
+               ("Поза графіком ДТЕК", fmt_dur(cmp_tot["unplanned"])),
+               ("Світло було під час планового відключення", fmt_dur(cmp_tot["missed"]))]
+    if totals[UNKNOWN] > 60:
+        kv.append(("Немає даних", fmt_dur(totals[UNKNOWN])))
+    kv_html = ('<table cellspacing="0" style="border-collapse:collapse;">'
+               + "".join(f'<tr><td {_TD.replace("text-align:center", "text-align:left")}>{k}</td>'
+                         f'<td {_TD.replace("text-align:center", "text-align:left")}><b>{v}</b></td></tr>'
+                         for k, v in kv) + "</table>")
+
+    heads = ["Дата", "Без світла", "Генератор", "Відкл."] + (["За графіком", "Поза графіком"] if has_plan else [])
+    trs = []
+    for d0, acc, cnt, cmp in day_rows:
+        cells = [f"{WEEKDAYS_UA[d0.weekday()]} {d0:%d.%m}", fmt_dur(acc[OUTAGE] + acc[GENERATOR]),
+                 fmt_dur(acc[GENERATOR]), str(cnt)]
+        if has_plan:
+            cells += [fmt_dur(cmp["planned"]), fmt_dur(cmp["unplanned"])] if cmp else ["—", "—"]
+        trs.append("<tr>" + "".join(f"<td {_TD}>{c}</td>" for c in cells) + "</tr>")
+    table = (f'<table cellspacing="0" style="border-collapse:collapse;"><tr>'
+             + "".join(f"<th {_TH}>{h}</th>" for h in heads) + "</tr>" + "".join(trs) + "</table>")
+
+    body = (kv_html + f'<div style="margin:14px 0 6px 0;">{legend_html(has_plan)}</div>'
+            + grid_html(rows, start, len(day_rows), end, 30, plans)
+            + '<h3 style="margin:18px 0 6px 0;">По днях</h3>' + table
+            + gen_block_html(gen_info(all_rows, cfg, end)))
+    html = _report_shell(f"Місячний звіт про електропостачання – {office}",
+                         f"{mname[0].upper() + mname[1:]} ({start:%d.%m} – {(end - timedelta(seconds=1)):%d.%m.%Y})",
+                         body)
+    csv_path = os.path.join(DATA_DIR, f"report_{year}-{month:02d}.csv")
+    _write_report_csv(csv_path, rows, notes, start, end)
+    subject = f"Місячний звіт про світло – {cfg.get('office_name', 'Офіс')} – {mname}"
+    return subject, html, csv_path
+
+
+PS_SEND = r"""param([string]$To, [string]$Cc, [string]$SubjectFile, [string]$BodyFile, [string]$Attach, [string]$Mode)
+$ErrorActionPreference = 'Stop'
+$ol = New-Object -ComObject Outlook.Application
+$m = $ol.CreateItem(0)
+$m.To = $To
+if ($Cc) { $m.CC = $Cc }
+$m.Subject = [System.IO.File]::ReadAllText($SubjectFile, [System.Text.Encoding]::UTF8).Trim()
+$m.HTMLBody = [System.IO.File]::ReadAllText($BodyFile, [System.Text.Encoding]::UTF8)
+if ($Attach) { [void]$m.Attachments.Add($Attach) }
+if ($Mode -eq 'display') { $m.Display() } else { $m.Send() }
+"""
+
+
+def send_outlook(cfg, subject, html, attach):
+    """Надсилає лист через встановлений Outlook (від імені користувача ноута)."""
+    to = cfg.get("report_to", "").strip()
+    if not to:
+        return False, "Не вказано отримувачів (Налаштування -> Кому)"
+    if sys.platform != "win32":
+        return False, "Надсилання через Outlook працює лише у Windows"
+    ps1 = os.path.join(DATA_DIR, "send_outlook.ps1")
+    subj_f = os.path.join(DATA_DIR, "mail_subject.txt")
+    body_f = os.path.join(DATA_DIR, "mail_body.html")
+    with open(ps1, "w", encoding="ascii") as f:
+        f.write(PS_SEND)
+    with open(subj_f, "w", encoding="utf-8") as f:
+        f.write(subject)
+    with open(body_f, "w", encoding="utf-8") as f:
+        f.write(html)
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1,
+             "-To", to, "-Cc", cfg.get("report_cc", ""), "-SubjectFile", subj_f,
+             "-BodyFile", body_f, "-Attach", attach, "-Mode", cfg.get("report_mode", "send")],
+            capture_output=True, text=True, timeout=120, creationflags=0x08000000)
+    except Exception as e:
+        return False, str(e)
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout).strip()[:500]
+    return True, "Звіт надіслано" if cfg.get("report_mode") != "display" else "Лист відкрито в Outlook"
+
+
+def _report_time(cfg):
+    hh, mm = (int(x) for x in str(cfg.get("report_time", "17:00")).split(":"))
+    return dtime(hh, mm)
+
+
+def last_scheduled(cfg, now):
+    """Останній запланований момент тижневої розсилки, що вже настав."""
+    wd = int(cfg.get("report_weekday", 4))
+    d = now.date() - timedelta(days=(now.weekday() - wd) % 7)
+    sched = datetime.combine(d, _report_time(cfg))
+    if sched > now:
+        sched -= timedelta(days=7)
+    return sched
+
+
+def report_due(mon, cfg, now):
+    sched = last_scheduled(cfg, now)
+    if mon.last_report is None:
+        mon.last_report = sched.date().isoformat()  # перший запуск – не надсилаємо «заднім числом»
+        return False
+    return mon.last_report < sched.date().isoformat()
+
+
+def last_monthly_scheduled(cfg, now):
+    sched = datetime.combine(now.date().replace(day=1), _report_time(cfg))
+    if sched > now:
+        prev = sched.date().replace(day=1) - timedelta(days=1)
+        sched = datetime.combine(prev.replace(day=1), _report_time(cfg))
+    return sched
+
+
+def monthly_due(mon, cfg, now):
+    if not cfg.get("monthly_report", True):
+        return None
+    sched = last_monthly_scheduled(cfg, now)
+    key = sched.strftime("%Y-%m")
+    if mon.last_monthly is None:
+        mon.last_monthly = key
+        return None
+    if mon.last_monthly < key:
+        prev = sched.date() - timedelta(days=1)
+        return key, prev.year, prev.month
+    return None
+
+
+def save_preview(mon, cfg):
+    _, html, _ = build_report(mon, cfg)
+    path = os.path.join(DATA_DIR, "report_preview.html")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(html)
+    return path
+
+
+# ---------------------------------------------------------------- іконки (для трею та ярликів)
+ICON_COLORS = {GRID: (22, 163, 74), OUTAGE: (100, 108, 120), GENERATOR: (245, 140, 20),
+               UNKNOWN: (148, 163, 184)}
+
+
+def _ico_image(size, rgb):
+    bolt = [(0.57, 0.10), (0.27, 0.56), (0.47, 0.56), (0.41, 0.90), (0.74, 0.42), (0.53, 0.42), (0.62, 0.10)]
+
+    def inside(x, y):
+        c, j = False, len(bolt) - 1
+        for i in range(len(bolt)):
+            xi, yi = bolt[i]
+            xj, yj = bolt[j]
+            if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / (yj - yi) + xi:
+                c = not c
+            j = i
+        return c
+
+    ss = 4
+    px = bytearray()
+    for y in range(size - 1, -1, -1):  # BMP – знизу вгору
+        for x in range(size):
+            cov = bc = 0
+            for sy in range(ss):
+                for sx in range(ss):
+                    fx, fy = (x + (sx + .5) / ss) / size, (y + (sy + .5) / ss) / size
+                    if (fx - .5) ** 2 + (fy - .5) ** 2 <= .48 ** 2:
+                        cov += 1
+                        bc += inside(fx, fy)
+            a = cov / ss ** 2
+            k = bc / cov if cov else 0
+            r, g, b = (int(c * (1 - k) + 255 * k) for c in rgb)
+            px += bytes((b, g, r, int(a * 255)))
+    mask = bytes(((size + 31) // 32) * 4 * size)
+    hdr = (40).to_bytes(4, "little") + size.to_bytes(4, "little") + (size * 2).to_bytes(4, "little") \
+        + (1).to_bytes(2, "little") + (32).to_bytes(2, "little") + bytes(4) \
+        + (len(px) + len(mask)).to_bytes(4, "little") + bytes(16)
+    return hdr + bytes(px) + mask
+
+
+def write_ico(path, rgb, sizes=(16, 32, 48)):
+    imgs = [_ico_image(s, rgb) for s in sizes]
+    out = bytearray(b"\x00\x00\x01\x00" + len(imgs).to_bytes(2, "little"))
+    off = 6 + 16 * len(imgs)
+    for s, im in zip(sizes, imgs):
+        out += bytes((s % 256, s % 256, 0, 0)) + (1).to_bytes(2, "little") + (32).to_bytes(2, "little") \
+            + len(im).to_bytes(4, "little") + off.to_bytes(4, "little")
+        off += len(im)
+    for im in imgs:
+        out += im
+    with open(path, "wb") as f:
+        f.write(out)
+
+
+def ensure_icons():
+    os.makedirs(ICON_DIR, exist_ok=True)
+    paths = {}
+    for code, rgb in ICON_COLORS.items():
+        p = os.path.join(ICON_DIR, f"{code.lower()}.ico")
+        if not os.path.exists(p):
+            write_ico(p, rgb)
+        paths[code] = p
+    return paths
+
+
+# ---------------------------------------------------------------- оновлення з GitHub
+UPDATE = {"checked": None, "latest": None, "notes": "", "page": None, "zip": None,
+          "available": False, "error": None, "busy": False, "msg": ""}
+UPDATE_FILES = ("power_monitor.py", "tray_win.py", "install.bat", "uninstall.bat", "README.md",
+                "CHANGELOG.md", "config.example.json")
+UPDATE_DIRS = ("web", "tools", "docs")
+CONTROL = {"quit": None}   # функція коректного виходу, задається в run_web
+
+
+def ver_tuple(v):
+    nums = re.findall(r"\d+", str(v or ""))[:3]
+    return tuple(int(x) for x in nums) + (0,) * (3 - len(nums)) if nums else (0, 0, 0)
+
+
+def _gh_open(url, cfg, accept="application/vnd.github+json", timeout=20):
+    req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": f"PowerMonitor/{__version__}",
+                                               "X-GitHub-Api-Version": "2022-11-28"})
+    if cfg.get("update_token"):
+        req.add_header("Authorization", f"Bearer {cfg['update_token']}")
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def check_update(cfg):
+    repo = str(cfg.get("update_repo", "")).strip().strip("/")
+    repo = re.sub(r"^https?://github\.com/", "", repo)
+    UPDATE["checked"] = datetime.now()
+    if not repo:
+        UPDATE.update(available=False, error="Не вказано репозиторій GitHub (Налаштування → Оновлення)")
+        return UPDATE
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        UPDATE.update(available=False, error="Репозиторій вказується як логін/назва, напр. ivan/power-monitor")
+        return UPDATE
+    try:
+        with _gh_open(f"https://api.github.com/repos/{repo}/releases/latest", cfg) as r:
+            data = json.load(r)
+        tag = data.get("tag_name", "")
+        UPDATE.update(latest=tag.lstrip("vV"), notes=(data.get("body") or "")[:5000],
+                      page=data.get("html_url"), zip=data.get("zipball_url"),
+                      available=ver_tuple(tag) > ver_tuple(__version__), error=None)
+        if UPDATE["available"]:
+            log.info("Доступне оновлення %s", tag)
+    except urllib.error.HTTPError as e:
+        UPDATE.update(available=False, error={
+            404: "Релізів не знайдено. Створіть Release на GitHub (або репозиторій приватний – потрібен токен)",
+            401: "Невірний токен GitHub", 403: "GitHub тимчасово обмежив запити – спробуйте пізніше"}
+            .get(e.code, f"GitHub відповів помилкою {e.code}"))
+    except Exception as e:
+        UPDATE.update(available=False, error=f"Немає зв'язку з GitHub: {e}")
+    return UPDATE
+
+
+def install_update(cfg):
+    """Завантажує останній реліз, робить резервну копію і замінює файли програми.
+    Журнал (data/) і config.json не чіпаються."""
+    if not UPDATE.get("zip"):
+        raise ValueError("Спочатку перевірте оновлення")
+    with _gh_open(UPDATE["zip"], cfg, accept="application/vnd.github+json", timeout=120) as r:
+        blob = r.read(60 * 1024 * 1024 + 1)
+    if len(blob) > 60 * 1024 * 1024:
+        raise ValueError("Архів релізу завеликий")
+    z = zipfile.ZipFile(io.BytesIO(blob))
+    names = z.namelist()
+    root = names[0].split("/")[0] + "/" if names and "/" in names[0] else ""
+    if root + "power_monitor.py" not in names:
+        raise ValueError("У релізі немає power_monitor.py – це не Power Monitor")
+    new_src = z.read(root + "power_monitor.py").decode("utf-8")
+    compile(new_src, "power_monitor.py", "exec")  # перевірка синтаксису до заміни
+    m = re.search(r'__version__\s*=\s*"([^"]+)"', new_src)
+    if not m or ver_tuple(m[1]) <= ver_tuple(__version__):
+        raise ValueError("Версія в релізі не новіша за встановлену")
+
+    files = {}
+    for name in names:
+        if name.endswith("/") or not name.startswith(root):
+            continue
+        rel = name[len(root):]
+        parts = rel.split("/")
+        if ".." in parts or rel.startswith("/") or ":" in rel:
+            continue
+        if rel in UPDATE_FILES or parts[0] in UPDATE_DIRS:
+            files[rel] = z.read(name)
+
+    backup = os.path.join(DATA_DIR, "backup", f"v{__version__}_{datetime.now():%Y%m%d-%H%M%S}")
+    staged = []
+    for rel, content in files.items():
+        dst = os.path.join(APP_DIR, *rel.split("/"))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.exists(dst):
+            bdst = os.path.join(backup, *rel.split("/"))
+            os.makedirs(os.path.dirname(bdst), exist_ok=True)
+            shutil.copy2(dst, bdst)
+        tmp = dst + ".new"
+        with open(tmp, "wb") as f:
+            f.write(content)
+        staged.append((tmp, dst))
+    for tmp, dst in staged:  # заміна – в самому кінці, коли все завантажено
+        os.replace(tmp, dst)
+    log.info("Оновлено до %s (%d файлів), резервна копія: %s", m[1], len(staged), backup)
+    return m[1], backup
+
+
+def restart_app():
+    """Запускає нову копію програми і коректно завершує поточну."""
+    flags = 0x00000008 | 0x00000200 if sys.platform == "win32" else 0  # DETACHED | NEW_PROCESS_GROUP
+    subprocess.Popen([sys.executable, os.path.join(APP_DIR, "power_monitor.py"), "--no-browser", "--restart"],
+                     cwd=APP_DIR, creationflags=flags, close_fds=True)
+    if CONTROL["quit"]:
+        CONTROL["quit"]()
+
+
+def start_update(cfg):
+    if UPDATE["busy"]:
+        return False
+    UPDATE.update(busy=True, msg="Завантажую оновлення…")
+
+    def worker():
+        try:
+            ver, _ = install_update(cfg)
+            UPDATE.update(msg=f"Встановлено {ver}, перезапуск…")
+            STOP.wait(1.5)
+            restart_app()
+        except Exception as e:
+            log.exception("Помилка оновлення")
+            UPDATE.update(busy=False, msg=f"Помилка оновлення: {e}")
+
+    threading.Thread(target=worker, daemon=True).start()
+    return True
+
+
+def update_json():
+    d = {k: (iso(v) if isinstance(v, datetime) else v) for k, v in UPDATE.items() if k != "zip"}
+    d["current"] = __version__
+    return d
+
+
+# ---------------------------------------------------------------- веб-панель: дані
+LOCK = threading.RLock()
+STOP = threading.Event()
+SEND = {"busy": False, "ok": None, "msg": "", "time": None, "retry_at": None, "kind": None}
+EDITABLE_KEYS = {
+    "office_name": str, "poll_sec": int, "telegram_bot_token": str, "telegram_chat_id": str,
+    "report_to": str, "report_cc": str, "report_weekday": int, "report_time": str,
+    "report_mode": str, "slot_minutes": int, "monthly_report": bool, "open_browser_on_start": bool,
+    "web_view_requires_password": bool, "tray_icon": bool,
+    "update_repo": str, "update_token": str, "update_auto_check": bool,
+    "gen_fuel_lph": float, "gen_service_interval_h": int, "gen_hours_at_start": float,
+}
+
+
+def parse_dt(s):
+    s = str(s).strip().replace("T", " ")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d.%m.%Y %H:%M"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            pass
+    raise ValueError(f"Невірний формат дати: {s}")
+
+
+def iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%S") if dt else None
+
+
+def row_json(mon, st, a, b, note, now):
+    ongoing = st == mon.state and a == mon.since
+    end = now if ongoing else b
+    return {"code": st, "label": LABELS[st], "start": iso(a), "end": iso(end),
+            "dur": (end - a).total_seconds(), "note": note, "ongoing": ongoing}
+
+
+def status_payload(mon, cfg, auth):
+    now = datetime.now()
+    rows4 = mon.all_rows_with_notes(now)
+    rows = [(s, a, b) for s, a, b, _ in rows4]
+    d0 = day_start(now)
+    acc, cnt = day_totals(rows, d0, now)
+    plans = plan_intervals(load_schedule(), d0, d0)
+    ginfo = gen_info(rows, cfg, now)
+    return {
+        "version": __version__,
+        "now": iso(now),
+        "office": cfg.get("office_name", "Офіс"),
+        "state": mon.state or UNKNOWN,
+        "label": LABELS[mon.state or UNKNOWN],
+        "since": iso(mon.since),
+        "generator": mon.generator,
+        "ac": mon.last_ac,
+        "today": acc, "today_outages": cnt,
+        "slots": day_slots(rows, d0, now),
+        "plan_today": [[iso(a), iso(b)] for a, b in plans],
+        "recent": [row_json(mon, *r, now) for r in rows4[-8:]][::-1],
+        "poll_sec": int(cfg.get("poll_sec", POLL_SEC)),
+        "auth": auth,
+        "next_report": iso(last_scheduled(cfg, now) + timedelta(days=7)),
+        "report_to": cfg.get("report_to", ""),
+        "gen": {"level": ginfo["level"], "left": ginfo["left"], "hours": ginfo["hours"]},
+        "send": {k: (iso(v) if isinstance(v, datetime) else v) for k, v in SEND.items()},
+        "update": update_json(),
+    }
+
+
+def stats_payload(mon, days, end_date=None):
+    now = datetime.now()
+    rows = mon.all_intervals(now)
+    today = day_start(min(end_date, now)) if end_date else day_start(now)
+    schedule = load_schedule()
+    out, tot, tot_cnt = [], {GRID: 0.0, OUTAGE: 0.0, GENERATOR: 0.0, UNKNOWN: 0.0}, 0
+    first = today - timedelta(days=days - 1)
+    plans_all = plan_intervals(schedule, first, today)
+    cmp_tot = compare_over(rows, schedule, first, now)
+    for i in range(days - 1, -1, -1):
+        d0 = today - timedelta(days=i)
+        acc, cnt = day_totals(rows, d0, now)
+        for k in tot:
+            tot[k] += acc[k]
+        tot_cnt += cnt
+        plans = [p for p in plans_all if p[0] >= d0 and p[0] < d0 + timedelta(days=1)]
+        out.append({"date": d0.strftime("%Y-%m-%d"), "label": f"{WEEKDAYS_UA[d0.weekday()]} {d0:%d.%m}",
+                    "slots": day_slots(rows, d0, now), "totals": acc, "outages": cnt,
+                    "plan": [[iso(a), iso(b)] for a, b in plans],
+                    "cmp": compare_over(rows, schedule, d0, min(now, d0 + timedelta(days=1)))})
+    return {"days": out, "totals": tot, "outages": tot_cnt, "cmp": cmp_tot, "has_plan": cmp_tot is not None}
+
+
+def start_send(mon, cfg, kind="week", end=None, ym=None, auto_key=None):
+    """kind='week' (end) або 'month' (ym=(year, month)). auto_key – позначка автоматичної розсилки."""
+    if SEND["busy"]:
+        return False
+    SEND.update(busy=True, kind=kind)
+
+    def worker():
+        now = datetime.now()
+        try:
+            with LOCK:
+                if kind == "month":
+                    subject, html, csv_path = build_monthly_report(mon, cfg, *ym)
+                else:
+                    subject, html, csv_path = build_report(mon, cfg, end or now)
+            ok, msg = send_outlook(cfg, subject, html, csv_path)
+        except Exception as e:
+            log.exception("Помилка звіту")
+            ok, msg = False, str(e)
+        log.info("Звіт %s: %s %s", kind, ok, msg)
+        with LOCK:
+            SEND.update(busy=False, ok=ok, msg=msg, time=now)
+            if ok:
+                SEND["retry_at"] = None
+                if auto_key == "week":
+                    mon.last_report = now.date().isoformat()
+                elif auto_key:
+                    mon.last_monthly = auto_key
+                mon._save(datetime.now())
+            elif auto_key:
+                SEND["retry_at"] = now + timedelta(minutes=30)
+
+    threading.Thread(target=worker, daemon=True).start()
+    return True
+
+
+def monitor_loop(mon, cfg):
+    last_gen_check = None
+    last_upd_check = None
+    while not STOP.is_set():
+        try:
+            now = datetime.now()
+            ac = ac_online()
+            with LOCK:
+                mon.tick(ac, now)
+                week = report_due(mon, cfg, now)
+                month = monthly_due(mon, cfg, now)
+            can_retry = SEND["retry_at"] is None or now >= SEND["retry_at"]
+            if not SEND["busy"] and can_retry:
+                if month:
+                    start_send(mon, cfg, "month", ym=(month[1], month[2]), auto_key=month[0])
+                elif week:
+                    start_send(mon, cfg, "week", auto_key="week")
+            if last_gen_check is None or (now - last_gen_check).total_seconds() > 600:
+                last_gen_check = now
+                with LOCK:
+                    gen_check_notify(mon.all_intervals(now), cfg, now)
+            if cfg.get("update_auto_check", True) and cfg.get("update_repo") and \
+                    (last_upd_check is None or (now - last_upd_check).total_seconds() > 6 * 3600):
+                last_upd_check = now
+                threading.Thread(target=check_update, args=(cfg,), daemon=True).start()
+        except Exception:
+            log.exception("Помилка в циклі моніторингу")
+        STOP.wait(max(2, int(cfg.get("poll_sec", POLL_SEC))))
+
+
+def save_config(cfg_live, data):
+    cfg = dict(cfg_live)  # перевіряємо копію, щоб невдале збереження нічого не зламало
+    for k, typ in EDITABLE_KEYS.items():
+        if k not in data:
+            continue
+        v = data[k]
+        if typ is bool:
+            v = bool(v)
+        elif typ is int:
+            v = int(float(v or 0))
+        elif typ is float:
+            v = float(str(v or 0).replace(",", "."))
+        else:
+            v = str(v).strip()
+        cfg[k] = v
+    if not (2 <= cfg["poll_sec"] <= 600):
+        raise ValueError("Інтервал перевірки – від 2 до 600 с")
+    if not (0 <= cfg["report_weekday"] <= 6):
+        raise ValueError("Невірний день тижня")
+    try:
+        _report_time(cfg)
+    except Exception:
+        raise ValueError("Невірний час розсилки")
+    if cfg["report_mode"] not in ("send", "display"):
+        raise ValueError("Невірний режим надсилання")
+    if cfg["slot_minutes"] not in (5, 10, 15, 30, 60):
+        raise ValueError("Крок шкали: 5, 10, 15, 30 або 60 хв")
+    if cfg["gen_fuel_lph"] < 0 or cfg["gen_service_interval_h"] < 0 or cfg["gen_hours_at_start"] < 0:
+        raise ValueError("Параметри генератора не можуть бути від'ємними")
+    if cfg.get("telegram_bot_token") == "•••":
+        cfg["telegram_bot_token"] = cfg_live.get("telegram_bot_token", "")
+    if cfg.get("update_token") == "•••":
+        cfg["update_token"] = cfg_live.get("update_token", "")
+    save_json(CONFIG_FILE, cfg)
+    cfg_live.update(cfg)
+
+
+# ---------------------------------------------------------------- веб-панель: доступ
+SESSIONS = {}   # token -> expiry
+FAILS = {}      # ip -> [count, locked_until]
+PBKDF2_ITER = 200_000
+
+
+def hash_password(pw):
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, PBKDF2_ITER)
+    return f"pbkdf2_sha256${PBKDF2_ITER}${salt.hex()}${dk.hex()}"
+
+
+def check_password(pw, stored):
+    try:
+        _, it, salt, dk = stored.split("$")
+        calc = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), bytes.fromhex(salt), int(it))
+        return hmac.compare_digest(calc.hex(), dk)
+    except Exception:
+        return False
+
+
+def make_handler(mon, cfg):
+    from http.server import BaseHTTPRequestHandler
+    from http.cookies import SimpleCookie
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "PowerMonitor"
+
+        def log_message(self, *a):
+            pass
+
+        # --- доступ
+        def _local(self):
+            return self.client_address[0] in ("127.0.0.1", "::1")
+
+        def _token(self):
+            c = SimpleCookie(self.headers.get("Cookie", ""))
+            return c["pm_session"].value if "pm_session" in c else None
+
+        def _logged(self):
+            t = self._token()
+            exp = SESSIONS.get(t) if t else None
+            return bool(exp and exp > datetime.now())
+
+        def _pw_set(self):
+            return bool(cfg.get("web_password_hash"))
+
+        def _can_view(self):
+            return self._local() or not (self._pw_set() and cfg.get("web_view_requires_password")) \
+                or self._logged()
+
+        def _can_edit(self):
+            return self._local() or (self._pw_set() and self._logged())
+
+        def _auth(self):
+            return {"local": self._local(), "logged_in": self._logged(), "password_set": self._pw_set(),
+                    "can_edit": self._can_edit(), "can_view": self._can_view()}
+
+        # --- відповіді
+        def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
+            if isinstance(body, (dict, list)):
+                body = json.dumps(body, ensure_ascii=False)
+            if isinstance(body, str):
+                body = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _err(self, code, msg):
+            self._send(code, {"error": msg})
+
+        def _end_param(self, q):
+            if q.get("end"):
+                d = datetime.strptime(q["end"], "%Y-%m-%d")
+                return min(datetime.now(), d.replace(hour=23, minute=59, second=59))
+            return None
+
+        # --- GET
+        def do_GET(self):
+            u = urllib.parse.urlparse(self.path)
+            q = dict(urllib.parse.parse_qsl(u.query))
+            try:
+                if u.path in ("/", "/index.html"):
+                    with open(os.path.join(WEB_DIR, "index.html"), encoding="utf-8") as f:
+                        return self._send(200, f.read(), "text/html; charset=utf-8")
+                if u.path == "/api/auth":
+                    return self._send(200, self._auth())
+                if not self._can_view():
+                    return self._err(401, "Потрібен вхід")
+                if u.path == "/api/status":
+                    with LOCK:
+                        return self._send(200, status_payload(mon, cfg, self._auth()))
+                if u.path == "/api/intervals":
+                    now = datetime.now()
+                    d_from = datetime.strptime(q["from"], "%Y-%m-%d") if q.get("from") \
+                        else day_start(now) - timedelta(days=6)
+                    d_to = day_start(datetime.strptime(q["to"], "%Y-%m-%d") if q.get("to") else now) \
+                        + timedelta(days=1)
+                    with LOCK:
+                        rows = [row_json(mon, *r, now) for r in mon.all_rows_with_notes(now)
+                                if r[2] > d_from and r[1] < d_to]
+                    return self._send(200, rows[::-1])
+                if u.path == "/api/stats":
+                    days = max(1, min(92, int(q.get("days", 7))))
+                    end_d = datetime.strptime(q["end"], "%Y-%m-%d") if q.get("end") else None
+                    with LOCK:
+                        return self._send(200, stats_payload(mon, days, end_d))
+                if u.path == "/api/schedule":
+                    return self._send(200, load_schedule())
+                if u.path == "/api/generator":
+                    now = datetime.now()
+                    with LOCK:
+                        return self._send(200, gen_info(mon.all_intervals(now), cfg, now))
+                if u.path == "/api/report":
+                    with LOCK:
+                        if q.get("type") == "month":
+                            y, m = (int(x) for x in q["month"].split("-"))
+                            _, html, _ = build_monthly_report(mon, cfg, y, m)
+                        else:
+                            _, html, _ = build_report(mon, cfg, self._end_param(q))
+                    return self._send(200, html, "text/html; charset=utf-8")
+                if u.path == "/api/update":
+                    if q.get("check"):
+                        check_update(cfg)
+                    return self._send(200, update_json())
+                if u.path == "/api/config":
+                    data = {k: cfg.get(k) for k in EDITABLE_KEYS}
+                    if not self._can_edit():
+                        data["telegram_bot_token"] = "•••" if data["telegram_bot_token"] else ""
+                    if data.get("update_token"):
+                        data["update_token"] = "•••"  # токен GitHub не показуємо навіть на ноутбуці
+                    return self._send(200, data)
+                if u.path == "/export.csv":
+                    with open(INTERVALS_FILE, "rb") as f:
+                        body = f.read()
+                    return self._send(200, body, "text/csv; charset=utf-8", {
+                        "Content-Disposition": f'attachment; filename="power_log_{datetime.now():%Y-%m-%d}.csv"'})
+                return self._err(404, "Не знайдено")
+            except Exception as e:
+                log.exception("GET %s", self.path)
+                return self._err(400, str(e))
+
+        # --- POST
+        def do_POST(self):
+            p = urllib.parse.urlparse(self.path).path
+            if "application/json" not in (self.headers.get("Content-Type") or ""):
+                return self._err(415, "Очікується JSON")  # захист від підробних форм (CSRF)
+            try:
+                n = min(int(self.headers.get("Content-Length") or 0), 1_000_000)
+                data = json.loads(self.rfile.read(n) or b"{}")
+            except Exception:
+                return self._err(400, "Невірний запит")
+            ip = self.client_address[0]
+            try:
+                if p == "/api/login":
+                    cnt, until = FAILS.get(ip, [0, None])
+                    if until and until > datetime.now():
+                        return self._err(429, "Забагато спроб. Спробуйте за кілька хвилин")
+                    if self._pw_set() and check_password(str(data.get("password", "")), cfg["web_password_hash"]):
+                        FAILS.pop(ip, None)
+                        tok = secrets.token_urlsafe(32)
+                        SESSIONS[tok] = datetime.now() + timedelta(days=30)
+                        return self._send(200, {"ok": True}, extra={
+                            "Set-Cookie": f"pm_session={tok}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Strict"})
+                    cnt += 1
+                    FAILS[ip] = [cnt, datetime.now() + timedelta(minutes=5) if cnt >= 8 else None]
+                    log.warning("Невдалий вхід з %s", ip)
+                    STOP.wait(1)
+                    return self._err(403, "Невірний пароль")
+                if p == "/api/logout":
+                    SESSIONS.pop(self._token(), None)
+                    return self._send(200, {"ok": True}, extra={
+                        "Set-Cookie": "pm_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"})
+                if not self._can_edit():
+                    return self._err(403, "Для змін увійдіть з паролем (або працюйте на ноутбуці з моніторингом)")
+                if p == "/api/generator":
+                    with LOCK:
+                        mon.set_generator(bool(data.get("on")), ac_online())
+                    return self._send(200, {"ok": True})
+                if p == "/api/generator/service":
+                    gen_add_service(data["hours"], str(data.get("note", "")).strip())
+                    return self._send(200, {"ok": True})
+                if p == "/api/override":
+                    with LOCK:
+                        mon.override(data["state"], parse_dt(data["start"]), parse_dt(data["end"]),
+                                     note=(data.get("note") or "виправлено вручну").strip())
+                    return self._send(200, {"ok": True})
+                if p == "/api/schedule":
+                    with LOCK:
+                        sch = load_schedule()
+                        if data.get("bulk"):
+                            parsed = parse_bulk_schedule(data["bulk"])
+                        else:
+                            rng = parse_ranges(data.get("text", ""))
+                            if (data.get("text") or "").strip() and not rng:
+                                raise ValueError("Не розпізнано час. Приклад: 08:00-12:00, 18:00-22:00")
+                            d1 = datetime.strptime(data["date"], "%Y-%m-%d")
+                            d2 = datetime.strptime(data.get("to") or data["date"], "%Y-%m-%d")
+                            if (d2 - d1).days > 62 or d2 < d1:
+                                raise ValueError("Невірний діапазон дат")
+                            parsed = {(d1 + timedelta(days=i)).date().isoformat(): rng
+                                      for i in range((d2 - d1).days + 1)}
+                        for k, v in parsed.items():
+                            if v:
+                                sch[k] = [list(x) for x in v]
+                            else:
+                                sch.pop(k, None)
+                        save_json(SCHEDULE_FILE, dict(sorted(sch.items())))
+                    return self._send(200, {"ok": True, "days": len(parsed)})
+                if p == "/api/report/send":
+                    if data.get("type") == "month":
+                        y, m = (int(x) for x in data["month"].split("-"))
+                        ok = start_send(mon, cfg, "month", ym=(y, m))
+                    else:
+                        ok = start_send(mon, cfg, "week", end=self._end_param(data))
+                    if not ok:
+                        return self._err(409, "Звіт уже надсилається")
+                    return self._send(200, {"ok": True})
+                if p == "/api/config":
+                    with LOCK:
+                        save_config(cfg, data)
+                    return self._send(200, {"ok": True})
+                if p == "/api/update/install":
+                    if not UPDATE.get("available"):
+                        raise ValueError("Оновлень немає – спочатку перевірте")
+                    if not start_update(cfg):
+                        return self._err(409, "Оновлення вже встановлюється")
+                    return self._send(200, {"ok": True})
+                if p == "/api/password":
+                    new = str(data.get("new", ""))
+                    if new and len(new) < 6:
+                        raise ValueError("Пароль – щонайменше 6 символів")
+                    with LOCK:
+                        cfg["web_password_hash"] = hash_password(new) if new else ""
+                        save_json(CONFIG_FILE, cfg)
+                    SESSIONS.clear()
+                    return self._send(200, {"ok": True})
+                return self._err(404, "Не знайдено")
+            except (ValueError, KeyError) as e:
+                return self._err(400, str(e))
+            except Exception as e:
+                log.exception("POST %s", p)
+                return self._err(500, str(e))
+
+    return Handler
+
+
+# ---------------------------------------------------------------- запуск
+def open_ui(url):
+    if sys.platform == "win32":
+        for p in (os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+                  os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe")):
+            if os.path.exists(p):
+                subprocess.Popen([p, f"--app={url}", "--window-size=1280,880"])
+                return
+    import webbrowser
+    webbrowser.open(url)
+
+
+def run_tray(mon, cfg, url, srv):
+    """Значок у треї (лише Windows). Блокує потік до виходу."""
+    from tray_win import Tray
+    icons = ensure_icons()
+
+    def get_state():
+        with LOCK:
+            st = mon.state or UNKNOWN
+            since = mon.since
+            gen = mon.generator
+        tip = f"{LABELS[st]} з {since:%H:%M}" if since.date() == datetime.now().date() \
+            else f"{LABELS[st]} з {since:%d.%m %H:%M}"
+        return {"code": st, "tip": f"Моніторинг світла\n{tip}", "generator": gen, "label": LABELS[st]}
+
+    def toggle_gen():
+        with LOCK:
+            mon.set_generator(not mon.generator, ac_online())
+
+    def send_week():
+        start_send(mon, cfg, "week")
+
+    def quit_app():
+        STOP.set()
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    tray = Tray(icons, get_state, on_open=lambda: open_ui(url), on_toggle_gen=toggle_gen,
+                on_send_report=send_week, on_quit=quit_app, logger=log)
+    CONTROL["quit"] = tray.stop
+    tray.run()
+
+
+def run_web(open_browser=True, restart=False):
+    import time
+    from http.server import ThreadingHTTPServer
+    setup_logging()
+    cfg = load_config()
+    port = int(cfg.get("web_port", 8765))
+    url = f"http://127.0.0.1:{port}/"
+    srv = None
+    for attempt in range(40 if restart else 1):  # після оновлення чекаємо, поки стара копія звільнить порт
+        try:
+            srv = ThreadingHTTPServer((cfg.get("web_host", "0.0.0.0"), port), None)
+            break
+        except OSError:
+            if restart:
+                time.sleep(0.5)
+    if srv is None:
+        if restart:
+            log.error("Після оновлення порт %s зайнятий – запуск скасовано", port)
+        else:
+            open_ui(url)  # уже запущено – просто відкриваємо панель
+        return
+    srv.daemon_threads = True
+
+    def quit_all():
+        STOP.set()
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    CONTROL["quit"] = quit_all
+    mon = Monitor(cfg)
+    srv.RequestHandlerClass = make_handler(mon, cfg)
+    log.info("Старт v%s, порт %s", __version__, port)
+    threading.Thread(target=monitor_loop, args=(mon, cfg), daemon=True).start()
+    if open_browser and cfg.get("open_browser_on_start", True):
+        threading.Timer(1.0, open_ui, args=(url,)).start()
+    use_tray = sys.platform == "win32" and cfg.get("tray_icon", True)
+    try:
+        if use_tray:
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                run_tray(mon, cfg, url, srv)
+            except Exception:
+                log.exception("Трей недоступний – працюємо без нього")
+                while not STOP.is_set():
+                    STOP.wait(3600)
+        else:
+            srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        STOP.set()
+        with LOCK:
+            mon._save(datetime.now())
+        srv.server_close()
+        log.info("Зупинено")
+
+
+if __name__ == "__main__":
+    if "--make-icons" in sys.argv:
+        print(ensure_icons())
+    elif "--report" in sys.argv:
+        _cfg = load_config()
+        _p = save_preview(Monitor(_cfg), _cfg)
+        print(_p)
+        try:
+            os.startfile(_p)
+        except AttributeError:
+            pass
+    else:
+        run_web(open_browser="--no-browser" not in sys.argv, restart="--restart" in sys.argv)
