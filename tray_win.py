@@ -26,7 +26,7 @@ TPM_RIGHTBUTTON, TPM_RETURNCMD, TPM_NONOTIFY = 0x0002, 0x0100, 0x0080
 IMAGE_ICON, LR_LOADFROMFILE, LR_DEFAULTSIZE = 1, 0x0010, 0x0040
 MB_YESNO, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST = 0x04, 0x20, 0x10000, 0x40000
 IDYES = 6
-ID_OPEN, ID_GEN, ID_REPORT, ID_QUIT = 1, 2, 3, 9
+ID_OPEN, ID_GEN, ID_REPORT, ID_BAT, ID_QUIT = 1, 2, 3, 4, 9
 
 
 class WNDCLASSW(ctypes.Structure):
@@ -77,13 +77,15 @@ _sig(kernel32.GetModuleHandleW, [wt.LPCWSTR], wt.HMODULE)
 
 
 class Tray:
-    def __init__(self, icons, get_state, on_open, on_toggle_gen, on_send_report, on_quit, logger=None):
+    def __init__(self, icons, get_state, on_open, on_toggle_gen, on_send_report, on_quit, logger=None,
+                 on_toggle_bat=None):
         self.icon_paths = icons          # {код стану: шлях до .ico}
         self.get_state = get_state       # -> {"code", "tip", "generator", "label"}
         self.on_open = on_open
         self.on_toggle_gen = on_toggle_gen
         self.on_send_report = on_send_report
         self.on_quit = on_quit
+        self.on_toggle_bat = on_toggle_bat
         self.log = logger
         self.hwnd = None
         self.hicons = {}
@@ -139,6 +141,9 @@ class Tray:
         user32.AppendMenuW(h, MF_SEPARATOR, 0, None)
         user32.AppendMenuW(h, MF_STRING | (MF_CHECKED if st["generator"] else 0), ID_GEN,
                            "Працюємо від генератора")
+        if self.on_toggle_bat:
+            user32.AppendMenuW(h, MF_STRING | (MF_CHECKED if st.get("backup") == "BATTERY" else 0), ID_BAT,
+                               "Працюємо " + st.get("battery_label", "від EcoFlow").lower())
         user32.AppendMenuW(h, MF_STRING, ID_REPORT, "Надіслати тижневий звіт")
         user32.AppendMenuW(h, MF_SEPARATOR, 0, None)
         user32.AppendMenuW(h, MF_STRING, ID_QUIT, "Вийти")
@@ -156,6 +161,13 @@ class Tray:
             q = "Генератор вимкнули?" if st["generator"] else "Позначити, що офіс працює від генератора?"
             if self._ask(q):
                 self._safe(self.on_toggle_gen)
+                self._refresh()
+        elif cmd == ID_BAT:
+            on = st.get("backup") == "BATTERY"
+            name = st.get("battery_label", "від EcoFlow").lower()
+            q = f"Офіс більше не працює {name}?" if on else f"Позначити, що офіс працює {name}?"
+            if self._ask(q):
+                self._safe(self.on_toggle_bat)
                 self._refresh()
         elif cmd == ID_REPORT:
             if self._ask("Надіслати тижневий звіт отримувачам з налаштувань?"):

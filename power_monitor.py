@@ -42,7 +42,7 @@ import socket
 import time as _time
 from datetime import datetime, timedelta, time as dtime
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR, "data")
@@ -60,14 +60,24 @@ POLL_SEC = 15            # як часто перевіряти зарядку (
 CONFIRM_POLLS = 2        # скільки перевірок поспіль потрібно для зміни стану
 HEARTBEAT_GAP_SEC = 120  # якщо програма не працювала довше – «Моніторинг не працював»
 
-GRID, OUTAGE, GENERATOR, UNKNOWN = "GRID", "OUTAGE", "GENERATOR", "UNKNOWN"
+GRID, OUTAGE, GENERATOR, BATTERY, UNKNOWN = "GRID", "OUTAGE", "GENERATOR", "BATTERY", "UNKNOWN"
 LABELS = {
     GRID: "Світло є",
     OUTAGE: "Світла немає",
     GENERATOR: "Від генератора",
+    BATTERY: "Від EcoFlow",       # зарядна станція / УМБ, назва – в налаштуваннях
     UNKNOWN: "Моніторинг не працював",
 }
-NO_GRID = (OUTAGE, GENERATOR)  # мережі немає (для порівняння з графіком)
+BACKUPS = (GENERATOR, BATTERY)              # ручні мітки резервного живлення
+NO_GRID = (OUTAGE, GENERATOR, BATTERY)      # мережі немає (для порівняння з графіком)
+
+
+def zero_acc():
+    return {k: 0.0 for k in LABELS}
+
+
+def apply_battery_label(cfg):
+    LABELS[BATTERY] = f"Від {(cfg.get('battery_name') or 'EcoFlow').strip()}"
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
 WEEKDAYS_UA = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]
 MONTHS_UA = ["січень", "лютий", "березень", "квітень", "травень", "червень", "липень",
@@ -90,6 +100,7 @@ DEFAULT_CONFIG = {
     "gen_fuel_lph": 0.0,        # витрата пального, л/год (0 – не рахувати)
     "gen_service_interval_h": 100,  # заміна масла кожні N мотогодин
     "gen_hours_at_start": 0.0,  # мотогодини генератора на момент запуску моніторингу
+    "battery_name": "EcoFlow",  # назва зарядної станції (стан «Від EcoFlow»)
     # --- веб-панель
     "web_port": 8765,
     "web_host": "0.0.0.0",      # "127.0.0.1" – тільки з цього ноутбука
@@ -196,6 +207,7 @@ def load_config():
         cfg.update(load_json(CONFIG_FILE, {}))
     cfg.pop("web_remote_edit", None)  # застарілий параметр v1.0
     save_json(CONFIG_FILE, cfg)       # дописує нові параметри після оновлення
+    apply_battery_label(cfg)
     return cfg
 
 
@@ -231,7 +243,7 @@ class Monitor:
         now = now or datetime.now()
         self.state = None
         self.since = now
-        self.generator = False
+        self.backup = None   # None | GENERATOR | BATTERY – ручна мітка резервного живлення
         self._pending = None
         self._pending_count = 0
         self._pending_since = None
@@ -264,7 +276,8 @@ class Monitor:
             "state": self.state,
             "since": self.since.strftime(TIME_FMT),
             "last_seen": now.strftime(TIME_FMT),
-            "generator": self.generator,
+            "generator": self.backup == GENERATOR,
+            "backup": self.backup,
             "last_report": self.last_report,
             "last_monthly": self.last_monthly,
         })
@@ -279,7 +292,8 @@ class Monitor:
             last_seen = datetime.strptime(s["last_seen"], TIME_FMT)
         except Exception:
             return
-        self.generator = bool(s.get("generator", False))
+        b = s.get("backup")
+        self.backup = b if b in BACKUPS else (GENERATOR if s.get("generator") else None)
         self.last_report = s.get("last_report")
         self.last_monthly = s.get("last_monthly")
         if state is None:
@@ -293,9 +307,13 @@ class Monitor:
             self.state, self.since = state, since
 
     # --- логіка
+    @property
+    def generator(self):
+        return self.backup == GENERATOR
+
     def _detected_state(self, ac):
-        if self.generator:
-            return GENERATOR  # ручна мітка має пріоритет
+        if self.backup:
+            return self.backup  # ручна мітка має пріоритет
         return GRID if ac else OUTAGE
 
     def _switch(self, new_state, at):
@@ -316,17 +334,20 @@ class Monitor:
             msg = f"🟢 {name}: світло з'явилося о {t}"
         elif new == GENERATOR:
             msg = f"🟡 {name}: працюємо від генератора з {t}"
+        elif new == BATTERY:
+            msg = f"🔋 {name}: працюємо від {LABELS[BATTERY][4:]} з {t}"
         else:
             return
-        if old in (OUTAGE, GENERATOR):
-            msg += f"\n({LABELS[old].lower()} тривало {fmt_dur((at - old_since).total_seconds())})"
+        if old in NO_GRID:
+            lab = LABELS[old]
+            msg += f"\n({lab[0].lower() + lab[1:]} тривало {fmt_dur((at - old_since).total_seconds())})"
         send_telegram(self.cfg, msg)
 
     def tick(self, ac, now=None):
         """Викликається кожні poll_sec секунд."""
         now = now or datetime.now()
         self.last_ac = ac
-        if ac is None and not self.generator:
+        if ac is None and not self.backup:
             self._save(now)  # не змогли прочитати – стан не чіпаємо
             return
         desired = self._detected_state(ac)
@@ -343,17 +364,29 @@ class Monitor:
             self._pending = None
         self._save(now)
 
-    def set_generator(self, on, ac=None, now=None):
+    def set_backup(self, kind, ac=None, now=None):
+        """kind: GENERATOR / BATTERY – працюємо від резерву; None – резерв вимкнули."""
+        if kind not in BACKUPS and kind is not None:
+            raise ValueError("Невідомий тип резервного живлення")
         now = now or datetime.now()
         if ac is not None:
             self.last_ac = ac
-        self.generator = on
+        self.backup = kind
         self._pending = None
-        if on:
-            self._switch(GENERATOR, now)
+        if kind:
+            if self.state != kind:
+                self._switch(kind, now)
         elif self.last_ac is not None:
-            self._switch(GRID if self.last_ac else OUTAGE, now)
+            desired = GRID if self.last_ac else OUTAGE
+            if self.state != desired:
+                self._switch(desired, now)
         self._save(now)
+
+    def set_generator(self, on, ac=None, now=None):
+        if on:
+            self.set_backup(GENERATOR, ac, now)
+        elif self.backup == GENERATOR:
+            self.set_backup(None, ac, now)
 
     # --- читання журналу
     def read_rows(self):
@@ -440,7 +473,7 @@ class Monitor:
 def day_totals(rows, d0, now):
     """Секунди по станах за добу d0 (до now) і кількість відключень, що почалися в цю добу."""
     d1 = min(d0 + timedelta(days=1), now)
-    acc = {GRID: 0.0, OUTAGE: 0.0, GENERATOR: 0.0, UNKNOWN: 0.0}
+    acc = zero_acc()
     cnt = 0
     for st, ra, rb in rows:
         acc[st] += _overlap(d0, d1, ra, rb)
@@ -456,7 +489,7 @@ def dominant_state(rows, a, b, end):
     b = min(b, end)
     if b <= a:
         return None
-    acc = {GRID: 0.0, OUTAGE: 0.0, GENERATOR: 0.0, UNKNOWN: 0.0}
+    acc = zero_acc()
     for st, ra, rb in rows:
         if rb > a and ra < b:
             acc[st] += _overlap(a, b, ra, rb)
@@ -803,6 +836,7 @@ REPORT_COLORS = {
     GRID: "#ffffff",       # світло є – білий
     OUTAGE: "#8c8c8c",     # без світла – сірий
     GENERATOR: "#f59a23",  # генератор – оранжевий
+    BATTERY: "#a78bfa",    # EcoFlow – фіолетовий
     UNKNOWN: "#dce8f5",    # немає даних
 }
 PLAN_COLOR = "#2f4b8a"    # смужка «за графіком ДТЕК»
@@ -858,7 +892,8 @@ def grid_html(rows, d_first, ndays, end, slot_min, plans=None):
 
 def legend_html(with_plan):
     items = [(REPORT_COLORS[GRID], "світло є"), (REPORT_COLORS[OUTAGE], "немає світла"),
-             (REPORT_COLORS[GENERATOR], "генератор"), (REPORT_COLORS[UNKNOWN], "немає даних")]
+             (REPORT_COLORS[GENERATOR], "генератор"), (REPORT_COLORS[BATTERY], LABELS[BATTERY][4:]),
+             (REPORT_COLORS[UNKNOWN], "немає даних")]
     if with_plan:
         items.append((PLAN_COLOR, "відключення за графіком ДТЕК (смужка під днем)"))
     return "".join(
@@ -914,7 +949,8 @@ def build_report(mon, cfg, end=None):
     has_plan = cmp_tot is not None
     office = html_mod.escape(cfg.get("office_name", "Офіс"))
 
-    day_rows, totals, total_cnt = [], {GRID: 0.0, OUTAGE: 0.0, GENERATOR: 0.0, UNKNOWN: 0.0}, 0
+    day_rows, totals, total_cnt = [], zero_acc(), 0
+    has_bat = any(st == BATTERY for st, _, _ in rows)
     for i in range(7):
         d0 = start + timedelta(days=i)
         acc, cnt = day_totals(rows, d0, end)
@@ -926,13 +962,14 @@ def build_report(mon, cfg, end=None):
 
     def srow(label, acc, cnt, cmp, bold=False):
         b1, b2 = ("<b>", "</b>") if bold else ("", "")
-        cells = [label, fmt_dur(acc[GRID]), fmt_dur(acc[OUTAGE]), fmt_dur(acc[GENERATOR]), str(cnt)]
+        cells = [label, fmt_dur(acc[GRID]), fmt_dur(acc[OUTAGE]), fmt_dur(acc[GENERATOR])] \
+            + ([fmt_dur(acc[BATTERY])] if has_bat else []) + [str(cnt)]
         if has_plan:
             cells += [fmt_dur(cmp["planned"]), fmt_dur(cmp["unplanned"])] if cmp else ["—", "—"]
         cells.append(fmt_dur(acc[UNKNOWN]))
         return "<tr>" + "".join(f"<td {_TD}>{b1}{c}{b2}</td>" for c in cells) + "</tr>"
 
-    heads = ["День", "Світло є", "Без світла", "Генератор", "Відключень"]
+    heads = ["День", "Світло є", "Без світла", "Генератор"] + ([LABELS[BATTERY][4:]] if has_bat else []) + ["Відключень"]
     if has_plan:
         heads += ["За графіком ДТЕК", "Поза графіком"]
     heads.append("Немає даних")
@@ -963,8 +1000,10 @@ def build_report(mon, cfg, end=None):
     fuel = ""
     if ginfo["lph"] and totals[GENERATOR]:
         fuel = f" (пальне ~{totals[GENERATOR] / 3600 * ginfo['lph']:.1f} л)".replace(".", ",")
-    key = (f'<p style="margin:0 0 6px 0;"><b>Без світла за тиждень: {fmt_dur(totals[OUTAGE] + totals[GENERATOR])}</b> '
-           f'({total_cnt} відкл.), з них від генератора: {fmt_dur(totals[GENERATOR])}{fuel}')
+    nogrid = totals[OUTAGE] + totals[GENERATOR] + totals[BATTERY]
+    bat = f", {LABELS[BATTERY].lower()}: {fmt_dur(totals[BATTERY])}" if has_bat else ""
+    key = (f'<p style="margin:0 0 6px 0;"><b>Без світла за тиждень: {fmt_dur(nogrid)}</b> '
+           f'({total_cnt} відкл.), з них від генератора: {fmt_dur(totals[GENERATOR])}{fuel}{bat}')
     if has_plan:
         key += (f'<br>За графіком ДТЕК: {fmt_dur(cmp_tot["planned"])}, '
                 f'<b style="color:#c62828;">поза графіком: {fmt_dur(cmp_tot["unplanned"])}</b>, '
@@ -1000,7 +1039,7 @@ def build_monthly_report(mon, cfg, year, month):
     office = html_mod.escape(cfg.get("office_name", "Офіс"))
     mname = f"{MONTHS_UA[month - 1]} {year}"
 
-    totals, total_cnt, day_rows = {GRID: 0.0, OUTAGE: 0.0, GENERATOR: 0.0, UNKNOWN: 0.0}, 0, []
+    totals, total_cnt, day_rows = zero_acc(), 0, []
     worst_day = None
     for i in range(ndays):
         d0 = start + timedelta(days=i)
@@ -1010,7 +1049,7 @@ def build_monthly_report(mon, cfg, year, month):
         for k in totals:
             totals[k] += acc[k]
         total_cnt += cnt
-        nog = acc[OUTAGE] + acc[GENERATOR]
+        nog = acc[OUTAGE] + acc[GENERATOR] + acc[BATTERY]
         if worst_day is None or nog > worst_day[1]:
             worst_day = (d0, nog)
         cmp = compare_over(rows, schedule, d0, min(d0 + timedelta(days=1), end)) if has_plan else None
@@ -1018,10 +1057,12 @@ def build_monthly_report(mon, cfg, year, month):
     lo = longest(rows, OUTAGE, start, end)
     lph = float(cfg.get("gen_fuel_lph", 0) or 0)
 
-    kv = [("Без світла (мережі немає)", fmt_dur(totals[OUTAGE] + totals[GENERATOR])),
+    has_bat = totals[BATTERY] > 0
+    kv = [("Без світла (мережі немає)", fmt_dur(totals[OUTAGE] + totals[GENERATOR] + totals[BATTERY])),
           ("Відключень", str(total_cnt)),
           ("Робота генератора", fmt_dur(totals[GENERATOR])
            + (f" (~{totals[GENERATOR] / 3600 * lph:.0f} л пального)" if lph else "")),
+          ] + ([(f"Робота від {LABELS[BATTERY][4:]}", fmt_dur(totals[BATTERY]))] if has_bat else []) + [
           ("Найдовше відключення", f"{fmt_dur((lo[1] - lo[0]).total_seconds())} "
                                    f"({lo[0]:%d.%m %H:%M} – {lo[1]:%d.%m %H:%M})" if lo else "—"),
           ("Найважчий день", f"{worst_day[0]:%d.%m} – {fmt_dur(worst_day[1])} без мережі" if worst_day else "—")]
@@ -1036,11 +1077,11 @@ def build_monthly_report(mon, cfg, year, month):
                          f'<td {_TD.replace("text-align:center", "text-align:left")}><b>{v}</b></td></tr>'
                          for k, v in kv) + "</table>")
 
-    heads = ["Дата", "Без світла", "Генератор", "Відкл."] + (["За графіком", "Поза графіком"] if has_plan else [])
+    heads = ["Дата", "Без світла", "Генератор"] + ([LABELS[BATTERY][4:]] if has_bat else []) + ["Відкл."] + (["За графіком", "Поза графіком"] if has_plan else [])
     trs = []
     for d0, acc, cnt, cmp in day_rows:
-        cells = [f"{WEEKDAYS_UA[d0.weekday()]} {d0:%d.%m}", fmt_dur(acc[OUTAGE] + acc[GENERATOR]),
-                 fmt_dur(acc[GENERATOR]), str(cnt)]
+        cells = [f"{WEEKDAYS_UA[d0.weekday()]} {d0:%d.%m}", fmt_dur(acc[OUTAGE] + acc[GENERATOR] + acc[BATTERY]),
+                 fmt_dur(acc[GENERATOR])] + ([fmt_dur(acc[BATTERY])] if has_bat else []) + [str(cnt)]
         if has_plan:
             cells += [fmt_dur(cmp["planned"]), fmt_dur(cmp["unplanned"])] if cmp else ["—", "—"]
         trs.append("<tr>" + "".join(f"<td {_TD}>{c}</td>" for c in cells) + "</tr>")
@@ -1156,7 +1197,7 @@ def save_preview(mon, cfg):
 
 
 # ---------------------------------------------------------------- іконки (для трею та ярликів)
-ICON_COLORS = {GRID: (22, 163, 74), OUTAGE: (100, 108, 120), GENERATOR: (245, 140, 20),
+ICON_COLORS = {GRID: (22, 163, 74), OUTAGE: (100, 108, 120), GENERATOR: (245, 140, 20), BATTERY: (124, 58, 237),
                UNKNOWN: (148, 163, 184)}
 
 
@@ -1365,7 +1406,7 @@ EDITABLE_KEYS = {
     "report_mode": str, "slot_minutes": int, "monthly_report": bool, "open_browser_on_start": bool,
     "web_view_requires_password": bool, "tray_icon": bool,
     "update_repo": str, "update_token": str, "update_auto_check": bool, "dtek_auto": bool,
-    "gen_fuel_lph": float, "gen_service_interval_h": int, "gen_hours_at_start": float,
+    "gen_fuel_lph": float, "gen_service_interval_h": int, "gen_hours_at_start": float, "battery_name": str,
 }
 
 
@@ -1447,6 +1488,8 @@ def status_payload(mon, cfg, auth):
         "label": LABELS[mon.state or UNKNOWN],
         "since": iso(mon.since),
         "generator": mon.generator,
+        "backup": mon.backup,
+        "battery_name": (cfg.get("battery_name") or "EcoFlow").strip(),
         "ac": mon.last_ac,
         "today": acc, "today_outages": cnt,
         "slots": day_slots(rows, d0, now),
@@ -1469,7 +1512,7 @@ def stats_payload(mon, days, end_date=None):
     rows = mon.all_intervals(now)
     today = day_start(min(end_date, now)) if end_date else day_start(now)
     schedule = load_schedule()
-    out, tot, tot_cnt = [], {GRID: 0.0, OUTAGE: 0.0, GENERATOR: 0.0, UNKNOWN: 0.0}, 0
+    out, tot, tot_cnt = [], zero_acc(), 0
     first = today - timedelta(days=days - 1)
     plans_all = plan_intervals(schedule, first, today)
     cmp_tot = compare_over(rows, schedule, first, now)
@@ -1590,12 +1633,16 @@ def save_config(cfg_live, data):
         cfg["telegram_bot_token"] = cfg_live.get("telegram_bot_token", "")
     if cfg.get("update_token") == "•••":
         cfg["update_token"] = cfg_live.get("update_token", "")
+    if not str(cfg.get("battery_name", "")).strip():
+        cfg["battery_name"] = "EcoFlow"
     save_json(CONFIG_FILE, cfg)
     cfg_live.update(cfg)
+    apply_battery_label(cfg_live)
 
 
 # ---------------------------------------------------------------- веб-панель: доступ
 SESSIONS = {}   # token -> expiry
+LOCAL_ONLY_POST = {"/api/config", "/api/password", "/api/update/install", "/api/dtek/address", "/api/dtek/auto"}
 FAILS = {}      # ip -> [count, locked_until]
 PBKDF2_ITER = 200_000
 
@@ -1730,10 +1777,12 @@ def make_handler(mon, cfg):
                             _, html, _ = build_report(mon, cfg, self._end_param(q))
                     return self._send(200, html, "text/html; charset=utf-8")
                 if u.path == "/api/update":
-                    if q.get("check"):
+                    if q.get("check") and self._local():
                         check_update(cfg)
                     return self._send(200, update_json())
                 if u.path == "/api/config":
+                    if not self._local():
+                        return self._err(403, "Налаштування доступні лише на ноутбуці з моніторингом")
                     data = {k: cfg.get(k) for k in EDITABLE_KEYS}
                     if not self._can_edit():
                         data["telegram_bot_token"] = "•••" if data["telegram_bot_token"] else ""
@@ -1783,6 +1832,13 @@ def make_handler(mon, cfg):
                         "Set-Cookie": "pm_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"})
                 if not self._can_edit():
                     return self._err(403, "Для змін увійдіть з паролем (або працюйте на ноутбуці з моніторингом)")
+                if p in LOCAL_ONLY_POST and not self._local():
+                    return self._err(403, "Налаштування змінюються лише на ноутбуці з моніторингом")
+                if p == "/api/backup":
+                    kind = data.get("kind") or None
+                    with LOCK:
+                        mon.set_backup(kind, ac_online())
+                    return self._send(200, {"ok": True})
                 if p == "/api/generator":
                     with LOCK:
                         mon.set_generator(bool(data.get("on")), ac_online())
@@ -1901,13 +1957,19 @@ def run_tray(mon, cfg, url, srv):
             st = mon.state or UNKNOWN
             since = mon.since
             gen = mon.generator
+            backup = mon.backup
         tip = f"{LABELS[st]} з {since:%H:%M}" if since.date() == datetime.now().date() \
             else f"{LABELS[st]} з {since:%d.%m %H:%M}"
-        return {"code": st, "tip": f"Моніторинг світла\n{tip}", "generator": gen, "label": LABELS[st]}
+        return {"code": st, "tip": f"Моніторинг світла\n{tip}", "generator": gen, "backup": backup,
+                "label": LABELS[st], "battery_label": LABELS[BATTERY]}
 
     def toggle_gen():
         with LOCK:
-            mon.set_generator(not mon.generator, ac_online())
+            mon.set_backup(None if mon.backup == GENERATOR else GENERATOR, ac_online())
+
+    def toggle_bat():
+        with LOCK:
+            mon.set_backup(None if mon.backup == BATTERY else BATTERY, ac_online())
 
     def send_week():
         start_send(mon, cfg, "week")
@@ -1917,7 +1979,7 @@ def run_tray(mon, cfg, url, srv):
         threading.Thread(target=srv.shutdown, daemon=True).start()
 
     tray = Tray(icons, get_state, on_open=lambda: open_ui(url), on_toggle_gen=toggle_gen,
-                on_send_report=send_week, on_quit=quit_app, logger=log)
+                on_send_report=send_week, on_quit=quit_app, logger=log, on_toggle_bat=toggle_bat)
     CONTROL["quit"] = tray.stop
     tray.run()
 
