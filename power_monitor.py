@@ -38,11 +38,15 @@ import urllib.request
 import zipfile
 import io
 import shutil
+import smtplib
+import ssl
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 import socket
 import time as _time
 from datetime import datetime, timedelta, time as dtime
 
-__version__ = "1.5.1"
+__version__ = "1.6.0"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR, "data")
@@ -96,6 +100,12 @@ DEFAULT_CONFIG = {
     "report_mode": "send",      # "send" – надсилати, "display" – відкрити лист для перевірки
     "slot_minutes": 15,         # крок шкали у тижневому звіті
     "monthly_report": True,     # місячний звіт 1-го числа о report_time
+    # --- як надсилати пошту: "outlook" (класичний Outlook на ноутбуці) або "smtp" (напряму на сервер)
+    "mail_method": "outlook",
+    "smtp_host": "", "smtp_port": 587,
+    "smtp_security": "starttls",  # starttls | ssl | none
+    "smtp_user": "", "smtp_password": "", "smtp_from": "",
+    "smtp_verify": True,          # перевіряти сертифікат сервера
     # --- генератор
     "gen_fuel_lph": 0.0,        # витрата пального, л/год (0 – не рахувати)
     "gen_service_interval_h": 100,  # заміна масла кожні N мотогодин
@@ -845,61 +855,56 @@ _TD = 'style="padding:4px 10px;border:1px solid #bbb;text-align:center;font-size
 
 
 def grid_html(rows, d_first, ndays, end, slot_min, plans=None):
-    """Шкала по днях. Сусідні однакові клітинки в межах години об'єднуються (colspan),
-    тож лист компактний і нормально виглядає в Outlook."""
+    """Шкала по днях для листа. Outlook малює HTML рушієм Word і ігнорує частину CSS,
+    тому розміри й кольори задаються атрибутами width/height/bgcolor, а кожна клітинка – окремо."""
     slot = timedelta(minutes=slot_min)
     sph = max(1, 60 // slot_min)
-    td = "padding:0;font-size:1px;line-height:{h}px;height:{h}px;"
-    hdr = ['<tr><td style="padding:2px 8px;"></td>'] + [
-        f'<td colspan="{sph}" style="font-size:10px;color:#555;text-align:left;'
-        f'padding:0 0 2px 2px;border-left:1px solid #bbb;">{h}</td>' for h in range(24)] + ["</tr>"]
-    out = hdr
+    cw = max(1, 24 // sph)            # ширина клітинки, px (година = 24 px)
+    hw = cw * sph
+    lw = 74                           # колонка з датою
+    total = lw + 24 * hw
+    cell = '<td width="{w}" height="{h}" bgcolor="{c}" style="font-size:1px;line-height:1px;{b}">&nbsp;</td>'
+    sep = "border-left:1px solid #999;"
+    out = [f'<tr><td width="{lw}" style="width:{lw}px;padding:0;"></td>'] + [
+        f'<td colspan="{sph}" width="{hw}" style="width:{hw}px;padding:0 0 2px 2px;font-size:9px;line-height:11px;'
+        f'color:#555;font-family:Arial,sans-serif;text-align:left;{sep}">{h}</td>' for h in range(24)] + ["</tr>"]
     for i in range(ndays):
         d0 = d_first + timedelta(days=i)
         rel = [r for r in rows if r[2] > d0 and r[1] < d0 + timedelta(days=1)]
-        cells = [f'<td style="padding:0 8px;font-size:12px;white-space:nowrap;'
-                 f'font-family:Segoe UI,Arial;border-top:1px solid #bbb;">'
-                 f'{WEEKDAYS_UA[d0.weekday()]} {d0:%d.%m}</td>']
-        plan_cells = ['<td style="padding:0;"></td>']
         day_plans = [p for p in (plans or []) if p[1] > d0 and p[0] < d0 + timedelta(days=1)]
-        for h in range(24):
-            states, pflags = [], []
-            for k in range(sph):
-                a = d0 + timedelta(hours=h) + slot * k
-                states.append(dominant_state(rel, a, a + slot, end) or UNKNOWN)
-                pflags.append(sum(_overlap(a, a + slot, pa, pb) for pa, pb in day_plans)
-                              >= slot.total_seconds() / 2)
-            for seq, color_of, height, target in ((states, REPORT_COLORS.get, 22, cells),
-                                                  (pflags, lambda f: PLAN_COLOR if f else "#ffffff", 5,
-                                                   plan_cells)):
-                k = 0
-                while k < sph:
-                    j = k
-                    while j + 1 < sph and seq[j + 1] == seq[k]:
-                        j += 1
-                    border = "border-left:1px solid #bbb;" if k == 0 else ""
-                    top = "border-top:1px solid #bbb;" if target is cells else ""
-                    span = f' colspan="{j - k + 1}"' if j > k else ""
-                    target.append(f'<td{span} style="{td.format(h=height)}background:{color_of(seq[k])};'
-                                  f'{border}{top}">&nbsp;</td>')
-                    k = j + 1
+        cells = [f'<td width="{lw}" style="width:{lw}px;padding:0 6px;font-size:12px;white-space:nowrap;'
+                 f'font-family:Segoe UI,Arial,sans-serif;border-top:1px solid #bbb;">'
+                 f'{WEEKDAYS_UA[d0.weekday()]} {d0:%d.%m}</td>']
+        pcells = [f'<td width="{lw}" style="width:{lw}px;padding:0;font-size:1px;line-height:1px;">&nbsp;</td>']
+        for k in range(24 * sph):
+            a = d0 + slot * k
+            st = dominant_state(rel, a, a + slot, end) or UNKNOWN
+            b_ = (sep if k % sph == 0 else "") + "border-top:1px solid #ccc;"
+            cells.append(cell.format(w=cw, h=20, c=REPORT_COLORS[st], b=b_))
+            if day_plans:
+                on = sum(_overlap(a, a + slot, pa, pb) for pa, pb in day_plans) >= slot.total_seconds() / 2
+                pcells.append(cell.format(w=cw, h=5, c=PLAN_COLOR if on else "#ffffff", b=sep if k % sph == 0 else ""))
         out.append(f'<tr>{"".join(cells)}</tr>')
         if day_plans:
-            out.append(f'<tr>{"".join(plan_cells)}</tr>')
-    return ('<table cellspacing="0" cellpadding="0" style="border-collapse:collapse;border:1px solid #999;">'
+            out.append(f'<tr>{"".join(pcells)}</tr>')
+    return (f'<table width="{total}" cellspacing="0" cellpadding="0" border="0" '
+            f'style="width:{total}px;border-collapse:collapse;table-layout:fixed;border:1px solid #999;">'
             + "".join(out) + "</table>")
 
 
 def legend_html(with_plan):
+    """Легенда таблицею – так кольорові квадратики видно й в Outlook."""
     items = [(REPORT_COLORS[GRID], "світло є"), (REPORT_COLORS[OUTAGE], "немає світла"),
              (REPORT_COLORS[GENERATOR], "генератор"), (REPORT_COLORS[BATTERY], LABELS[BATTERY][4:]),
              (REPORT_COLORS[UNKNOWN], "немає даних")]
     if with_plan:
-        items.append((PLAN_COLOR, "відключення за графіком ДТЕК (смужка під днем)"))
-    return "".join(
-        f'<span style="display:inline-block;margin-right:16px;font-size:12px;">'
-        f'<span style="display:inline-block;width:14px;height:14px;background:{c};border:1px solid #999;'
-        f'vertical-align:middle;"></span> {t}</span>' for c, t in items)
+        items.append((PLAN_COLOR, "за графіком ДТЕК (смужка під днем)"))
+    tds = "".join(
+        f'<td width="14" height="14" bgcolor="{c}" style="width:14px;height:14px;border:1px solid #999;'
+        f'font-size:1px;line-height:1px;">&nbsp;</td>'
+        f'<td style="padding:0 16px 0 6px;font-size:12px;font-family:Segoe UI,Arial,sans-serif;'
+        f'white-space:nowrap;">{t}</td>' for c, t in items)
+    return f'<table cellspacing="0" cellpadding="0" border="0" style="border-collapse:collapse;"><tr>{tds}</tr></table>'
 
 
 def gen_block_html(info):
@@ -1139,8 +1144,94 @@ def send_outlook(cfg, subject, html, attach):
     except Exception as e:
         return False, str(e)
     if r.returncode != 0:
-        return False, (r.stderr or r.stdout).strip()[:500]
+        err = (r.stderr or r.stdout).strip()
+        low = err.lower()
+        if "80040154" in low or "class not registered" in low or "фабрик" in low or "comobject" in low:
+            return False, ("Не знайдено класичний Outlook. «Нова Outlook» для Windows не дозволяє програмам "
+                           "надсилати листи – оберіть у Налаштуваннях → Пошта спосіб «Напряму через поштовий сервер (SMTP)».")
+        if "80004004" in low or "aborted" in low or "прерван" in low:
+            return False, ("Outlook заблокував надсилання (вікно безпеки або антивірус). Дозвольте доступ програмам "
+                           "в Outlook (Центр безпеки → Програмний доступ) або використайте SMTP.")
+        return False, "Outlook: " + err[:400]
     return True, "Звіт надіслано" if cfg.get("report_mode") != "display" else "Лист відкрито в Outlook"
+
+
+def _recipients(text):
+    return [x.strip() for x in re.split(r"[;,]", text or "") if x.strip()]
+
+
+def send_smtp(cfg, subject, html, attach=None):
+    """Надсилає лист напряму через поштовий сервер (SMTP) – без Outlook."""
+    to, cc = _recipients(cfg.get("report_to")), _recipients(cfg.get("report_cc"))
+    if not to:
+        return False, "Не вказано отримувачів (Налаштування → Кому)"
+    host = str(cfg.get("smtp_host", "")).strip()
+    if not host:
+        return False, "Не вказано SMTP-сервер (Налаштування → Пошта)"
+    port = int(cfg.get("smtp_port") or 587)
+    sec = cfg.get("smtp_security", "starttls")
+    user, pw = str(cfg.get("smtp_user", "")).strip(), cfg.get("smtp_password", "")
+    sender = str(cfg.get("smtp_from", "")).strip() or user
+    if not sender:
+        return False, "Не вказано адресу відправника (поле «Від кого» або «Логін»)"
+    msg = EmailMessage()
+    msg["Subject"], msg["From"], msg["To"] = subject, sender, ", ".join(to)
+    if cc:
+        msg["Cc"] = ", ".join(cc)
+    msg["Date"], msg["Message-ID"] = formatdate(localtime=True), make_msgid()
+    msg.set_content("Звіт моніторингу світла у форматі HTML. Відкрийте лист у поштовій програмі з підтримкою HTML.")
+    msg.add_alternative(html, subtype="html")
+    if attach and os.path.exists(attach):
+        with open(attach, "rb") as f:
+            msg.add_attachment(f.read(), maintype="text", subtype="csv", filename=os.path.basename(attach))
+    ctx = ssl.create_default_context()
+    if not cfg.get("smtp_verify", True):
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    where = f"{host}:{port}"
+    try:
+        srv = smtplib.SMTP_SSL(host, port, timeout=30, context=ctx) if sec == "ssl" else smtplib.SMTP(host, port, timeout=30)
+        with srv:
+            srv.ehlo()
+            if sec == "starttls":
+                srv.starttls(context=ctx)
+                srv.ehlo()
+            if user and pw:
+                srv.login(user, pw)
+            srv.send_message(msg, from_addr=sender, to_addrs=to + cc)
+    except smtplib.SMTPAuthenticationError as e:
+        t = (e.smtp_error or b"").decode("utf-8", "replace") if isinstance(e.smtp_error, bytes) else str(e.smtp_error)
+        if "5.7.139" in t or "SmtpClientAuthentication" in t or "basic authentication is disabled" in t.lower():
+            return False, ("Microsoft 365 відхилив вхід: для цієї скриньки вимкнено SMTP AUTH (або вхід за паролем). "
+                           "Попросіть адміністратора M365 увімкнути «Authenticated SMTP» для скриньки-відправника, "
+                           "або використовуйте корпоративний SMTP-relay / класичний Outlook.")
+        if "5.7.8" in t or "Application-specific password" in t or "Username and Password not accepted" in t:
+            return False, "Сервер не прийняв логін/пароль. Для Gmail потрібен «пароль програми» (App Password), а не звичайний."
+        return False, f"Сервер {where} не прийняв логін/пароль: {e.smtp_code} {t[:200]}"
+    except smtplib.SMTPRecipientsRefused as e:
+        bad = ", ".join(f"{a} ({c} {m.decode('utf-8', 'replace') if isinstance(m, bytes) else m})"
+                        for a, (c, m) in e.recipients.items())
+        return False, (f"Сервер відхилив отримувачів: {bad[:300]}. Якщо це «relay denied» – серверу потрібен "
+                       f"логін/пароль або дозвіл на пересилання з IP цього ноутбука.")
+    except smtplib.SMTPSenderRefused as e:
+        return False, f"Сервер відхилив відправника {sender}: {e.smtp_code} {e.smtp_error!r}"[:400]
+    except ssl.SSLCertVerificationError as e:
+        return False, (f"Сертифікат сервера {where} не пройшов перевірку ({e.verify_message}). Для внутрішнього "
+                       f"корпоративного сервера можна вимкнути «Перевіряти сертифікат».")
+    except ssl.SSLError as e:
+        return False, (f"Помилка шифрування з {where}: {e}. Перевірте тип захисту: 587 – STARTTLS, 465 – SSL, "
+                       f"25 – часто без шифрування.")
+    except smtplib.SMTPNotSupportedError as e:
+        return False, f"Сервер {where} не підтримує обраний режим ({e}). Спробуйте інший тип захисту."
+    except (OSError, smtplib.SMTPException) as e:
+        return False, (f"Не вдалося підключитися до {where}: {e}. Перевірте адресу й порт; у корпоративній мережі "
+                       f"вихідні порти 25/587/465 можуть бути закриті брандмауером – уточніть в адміністратора.")
+    return True, "Звіт надіслано"
+
+
+def send_mail(cfg, subject, html, attach=None):
+    if cfg.get("mail_method") == "smtp":
+        return send_smtp(cfg, subject, html, attach)
+    return send_outlook(cfg, subject, html, attach or "")
 
 
 def _report_time(cfg):
@@ -1403,7 +1494,8 @@ SEND = {"busy": False, "ok": None, "msg": "", "time": None, "retry_at": None, "k
 EDITABLE_KEYS = {
     "office_name": str, "poll_sec": int, "telegram_bot_token": str, "telegram_chat_id": str,
     "report_to": str, "report_cc": str, "report_weekday": int, "report_time": str,
-    "report_mode": str, "slot_minutes": int, "monthly_report": bool, "open_browser_on_start": bool,
+    "report_mode": str, "mail_method": str, "smtp_host": str, "smtp_port": int, "smtp_security": str,
+    "smtp_user": str, "smtp_password": str, "smtp_from": str, "smtp_verify": bool, "slot_minutes": int, "monthly_report": bool, "open_browser_on_start": bool,
     "web_view_requires_password": bool, "tray_icon": bool,
     "update_repo": str, "update_token": str, "update_auto_check": bool, "dtek_auto": bool,
     "gen_fuel_lph": float, "gen_service_interval_h": int, "gen_hours_at_start": float, "battery_name": str,
@@ -1544,7 +1636,7 @@ def start_send(mon, cfg, kind="week", end=None, ym=None, auto_key=None):
                     subject, html, csv_path = build_monthly_report(mon, cfg, *ym)
                 else:
                     subject, html, csv_path = build_report(mon, cfg, end or now)
-            ok, msg = send_outlook(cfg, subject, html, csv_path)
+            ok, msg = send_mail(cfg, subject, html, csv_path)
         except Exception as e:
             log.exception("Помилка звіту")
             ok, msg = False, str(e)
@@ -1625,6 +1717,14 @@ def save_config(cfg_live, data):
         raise ValueError("Невірний час розсилки")
     if cfg["report_mode"] not in ("send", "display"):
         raise ValueError("Невірний режим надсилання")
+    if cfg["mail_method"] not in ("outlook", "smtp"):
+        raise ValueError("Невірний спосіб надсилання пошти")
+    if cfg["smtp_security"] not in ("starttls", "ssl", "none"):
+        raise ValueError("Невірний тип захисту SMTP")
+    if not (1 <= int(cfg["smtp_port"] or 0) <= 65535):
+        raise ValueError("Порт SMTP – від 1 до 65535")
+    if cfg.get("smtp_password") == "•••":
+        cfg["smtp_password"] = cfg_live.get("smtp_password", "")
     if cfg["slot_minutes"] not in (5, 10, 15, 30, 60):
         raise ValueError("Крок шкали: 5, 10, 15, 30 або 60 хв")
     if cfg["gen_fuel_lph"] < 0 or cfg["gen_service_interval_h"] < 0 or cfg["gen_hours_at_start"] < 0:
@@ -1642,7 +1742,8 @@ def save_config(cfg_live, data):
 
 # ---------------------------------------------------------------- веб-панель: доступ
 SESSIONS = {}   # token -> expiry
-LOCAL_ONLY_POST = {"/api/config", "/api/password", "/api/update/install", "/api/dtek/address", "/api/dtek/auto"}
+LOCAL_ONLY_POST = {"/api/config", "/api/password", "/api/update/install", "/api/dtek/address", "/api/dtek/auto",
+                   "/api/mail/test"}
 FAILS = {}      # ip -> [count, locked_until]
 PBKDF2_ITER = 200_000
 
@@ -1788,6 +1889,8 @@ def make_handler(mon, cfg):
                         data["telegram_bot_token"] = "•••" if data["telegram_bot_token"] else ""
                     if data.get("update_token"):
                         data["update_token"] = "•••"  # токен GitHub не показуємо навіть на ноутбуці
+                    if data.get("smtp_password"):
+                        data["smtp_password"] = "•••"  # пароль пошти теж
                     return self._send(200, data)
                 if u.path == "/export.csv":
                     with open(INTERVALS_FILE, "rb") as f:
@@ -1834,6 +1937,12 @@ def make_handler(mon, cfg):
                     return self._err(403, "Для змін увійдіть з паролем (або працюйте на ноутбуці з моніторингом)")
                 if p in LOCAL_ONLY_POST and not self._local():
                     return self._err(403, "Налаштування змінюються лише на ноутбуці з моніторингом")
+                if p == "/api/mail/test":
+                    html = _report_shell("Тестовий лист Power Monitor", datetime.now().strftime("%d.%m.%Y %H:%M"),
+                                         "<p>Якщо ви бачите цей лист – надсилання звітів налаштовано правильно.</p>")
+                    ok, msg = send_mail(cfg, f"Тест: моніторинг світла – {cfg.get('office_name', 'Офіс')}", html, None)
+                    log.info("Тестовий лист: %s %s", ok, msg)
+                    return self._send(200, {"ok": ok, "msg": "Тестовий лист надіслано – перевірте пошту (і «Спам»)" if ok else msg})
                 if p == "/api/backup":
                     kind = data.get("kind") or None
                     with LOCK:

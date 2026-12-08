@@ -463,12 +463,26 @@ textarea:focus{border-color:#86efac;box-shadow:0 0 0 3px rgba(34,197,94,.15)}
           <label>Відкривати панель при запуску</label><label class="switch"><input type="checkbox" name="open_browser_on_start"><span></span></label>
           <label>Значок у треї</label><label class="switch"><input type="checkbox" name="tray_icon"><span></span></label>
           <div class="hint">Зміна діє після перезапуску програми</div>
-          <h4>Звіти (Outlook)</h4>
+          <h4>Звіти на пошту</h4>
           <label>Кому</label><input type="text" name="report_to" placeholder="director@firma.ua; it@firma.ua">
           <label>Копія</label><input type="text" name="report_cc">
           <label>День розсилки</label><select name="report_weekday"><option value="0">Понеділок</option><option value="1">Вівторок</option><option value="2">Середа</option><option value="3">Четвер</option><option value="4">П'ятниця</option><option value="5">Субота</option><option value="6">Неділя</option></select>
           <label>Час розсилки</label><input type="time" name="report_time">
-          <label>Режим</label><select name="report_mode"><option value="send">Надсилати одразу</option><option value="display">Відкривати лист у Outlook для перевірки</option></select>
+          <label>Як надсилати</label><select name="mail_method" id="mailMethod"><option value="outlook">Через Outlook на цьому ноутбуці (класичний)</option><option value="smtp">Напряму через поштовий сервер (SMTP)</option></select>
+          <div class="hint">Outlook – найпростіше, якщо на ноутбуці класичний Outlook. SMTP – якщо Outlook немає або стоїть «нова Outlook»</div>
+          <div class="outlook-row" style="display:contents"><label>Режим</label><select name="report_mode"><option value="send">Надсилати одразу</option><option value="display">Відкривати лист у Outlook для перевірки</option></select></div>
+          <div class="smtp-row" style="display:contents">
+            <label>Готові налаштування</label><div class="toolbar" style="margin:0"><button class="btn" type="button" data-smtp="smtp.office365.com|587|starttls">Microsoft 365</button><button class="btn" type="button" data-smtp="smtp.gmail.com|587|starttls">Gmail</button><button class="btn" type="button" data-smtp="smtp.ukr.net|465|ssl">ukr.net</button></div>
+            <label>SMTP-сервер</label><input type="text" name="smtp_host" placeholder="smtp.office365.com або mail.firma.ua">
+            <label>Порт і захист</label><div class="toolbar" style="margin:0"><input type="number" name="smtp_port" min="1" max="65535" style="width:100px"><select name="smtp_security"><option value="starttls">STARTTLS (зазвичай 587)</option><option value="ssl">SSL/TLS (зазвичай 465)</option><option value="none">Без шифрування (25, внутрішній relay)</option></select></div>
+            <label>Логін</label><input type="text" name="smtp_user" autocomplete="off" placeholder="звичайно – повна адреса пошти">
+            <label>Пароль</label><input type="password" name="smtp_password" autocomplete="new-password" placeholder="для Gmail – пароль програми">
+            <div class="hint">Для внутрішнього relay без авторизації логін і пароль залиш порожніми. Пароль зберігається лише в config.json на цьому ноутбуці</div>
+            <label>Від кого</label><input type="text" name="smtp_from" placeholder="якщо відрізняється від логіна">
+            <label>Перевіряти сертифікат</label><label class="switch"><input type="checkbox" name="smtp_verify"><span></span></label>
+            <div class="hint">Вимикай лише для внутрішнього корпоративного сервера з власним сертифікатом</div>
+          </div>
+          <span></span><div class="toolbar" style="margin:0"><button class="btn" type="button" id="mailTest">✉ Надіслати тестовий лист</button><span class="note" id="mailTestRes"></span></div>
           <label>Місячний звіт</label><label class="switch"><input type="checkbox" name="monthly_report"><span></span></label>
           <div class="hint">1-го числа о тій самій годині – зведення за минулий місяць</div>
           <label>Крок шкали у звіті</label><select name="slot_minutes"><option>5</option><option>10</option><option>15</option><option>30</option><option>60</option></select>
@@ -820,6 +834,7 @@ async function loadCfg(){
   for (const el of uf.elements){ if (!el.name || !(el.name in c)) continue; if (el.type === 'checkbox') el.checked = !!c[el.name]; else el.value = c[el.name] ?? ''; el.disabled = !canEdit; }
   for (const [k, v] of Object.entries(c)){ const el = f.elements[k]; if (!el) continue; if (el.type === 'checkbox') el.checked = !!v; else el.value = v ?? ''; }
   [...f.elements].forEach(el => { if (el.tagName !== 'BUTTON') el.disabled = !canEdit; });
+  mailRows();
   const A = S ? S.auth : {password_set:false};
   $('#pwState').innerHTML = A.password_set ? '<span class="badge ok">встановлено</span>' : '<span class="badge">не встановлено</span>';
   $('#viewPw').checked = !!c.web_view_requires_password; $('#viewPw').disabled = !A.password_set;
@@ -827,6 +842,30 @@ async function loadCfg(){
 $('#pwSet').onclick = async () => { try { await api('/api/password', {new:$('#pwNew').value}); $('#pwNew').value = ''; toast('Пароль встановлено'); await loadStatus(); loadCfg(); } catch(e){ toast(e.message, true); } };
 $('#pwClear').onclick = async () => { if (!confirm('Зняти пароль? З інших ПК панель буде лише для перегляду.')) return; try { await api('/api/password', {new:''}); await api('/api/config', {web_view_requires_password:false}); toast('Пароль знято'); await loadStatus(); loadCfg(); } catch(e){ toast(e.message, true); } };
 $('#viewPw').onchange = async e => { try { await api('/api/config', {web_view_requires_password:e.target.checked}); toast('Збережено'); } catch(err){ toast(err.message, true); e.target.checked = !e.target.checked; } };
+function mailRows(){
+  const smtp = $('#mailMethod').value === 'smtp';
+  document.querySelectorAll('.smtp-row').forEach(x => x.style.display = smtp ? 'contents' : 'none');
+  document.querySelectorAll('.outlook-row').forEach(x => x.style.display = smtp ? 'none' : 'contents');
+}
+$('#mailMethod').addEventListener('change', mailRows);
+document.querySelectorAll('[data-smtp]').forEach(b => b.onclick = () => {
+  const [h, p, sec] = b.dataset.smtp.split('|'), f = $('#cfgForm');
+  f.elements.smtp_host.value = h; f.elements.smtp_port.value = p; f.elements.smtp_security.value = sec;
+  toast('Підставлено налаштування ' + b.textContent + ' – введи логін і пароль');
+});
+function cfgData(){
+  const f = $('#cfgForm'), data = {};
+  [...f.elements].forEach(el => { if (!el.name) return; data[el.name] = el.type === 'checkbox' ? el.checked : el.value; });
+  return data;
+}
+$('#mailTest').onclick = async () => {
+  const r0 = $('#mailTestRes'); r0.className = 'note'; r0.textContent = 'зберігаю налаштування й надсилаю…';
+  try {
+    await api('/api/config', cfgData());
+    const r = await api('/api/mail/test', {});
+    r0.className = r.ok ? 'good' : 'bad'; r0.textContent = r.msg;
+  } catch(e){ r0.className = 'bad'; r0.textContent = e.message; }
+};
 $('#cfgSave').onclick = async () => {
   const f = $('#cfgForm'), data = {};
   [...f.elements].forEach(el => { if (!el.name) return; data[el.name] = el.type === 'checkbox' ? el.checked : el.value; });
