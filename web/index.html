@@ -370,7 +370,8 @@ textarea:focus{border-color:#86efac;box-shadow:0 0 0 3px rgba(34,197,94,.15)}
         <div class="toolbar edit-only" style="margin:14px 0 0">
           <input type="text" id="dkStreet" list="dkStreets" placeholder="Вулиця, напр. Хрещатик" autocomplete="off" style="min-width:300px">
           <datalist id="dkStreets"></datalist>
-          <select id="dkHouse" disabled style="min-width:120px"><option value="">будинок</option></select>
+          <input type="text" id="dkHouse" list="dkHouses" placeholder="будинок, напр. 132" autocomplete="off" disabled style="width:170px">
+          <datalist id="dkHouses"></datalist>
           <button class="btn primary" id="dkSave">Зберегти адресу</button>
           <button class="btn" id="dkSync">Оновити зараз</button>
         </div>
@@ -894,7 +895,7 @@ $('#scNext').onclick = () => { const n = new Date(+scEnd + 7 * 864e5); scEnd = n
 $('#scNow').onclick = () => { scEnd = new Date(); loadSchedule(); };
 
 /* ---------------- графік ДТЕК за адресою */
-let dkStreetMap = {}, dkTimer = null, dkLoadedStreet = null;
+let dkStreetMap = {}, dkHouseMap = {}, dkTimer = null, dkHTimer = null, dkStreetId = null;
 function renderDtek(d){
   const st = $('#dkState');
   $('#dkAuto').checked = !!d.auto; $('#dkAuto').disabled = !d.group;
@@ -908,21 +909,35 @@ function renderDtek(d){
       + (d.synced ? ` · оновлено ${shortWhen(pd(d.synced))}` : '') + tmr + emg
       + (d.error ? `<br><span class="bad">Помилка: ${esc(d.error)}</span>` : '');
   }
-  if (!$('#dkStreet').value && d.street){ $('#dkStreet').value = d.street; dkStreetMap[d.street] = d.street_id; loadHouses(d.street_id, d.house_id); }
+  if (!$('#dkStreet').value && d.street){
+    $('#dkStreet').value = d.street; dkStreetMap[d.street] = d.street_id; selectStreet(d.street_id);
+    $('#dkHouse').value = d.house || ''; if (d.house) dkHouseMap[d.house] = d.house_id;
+  }
 }
-async function loadHouses(streetId, selectId){
-  if (!streetId || dkLoadedStreet === streetId) return;
-  dkLoadedStreet = streetId;
-  const sel = $('#dkHouse'); sel.disabled = true; sel.innerHTML = '<option value="">завантаження…</option>';
+function selectStreet(id){
+  if (!id || dkStreetId === id) return;
+  dkStreetId = id; dkHouseMap = {};
+  const h = $('#dkHouse'); h.disabled = false; h.value = ''; $('#dkHouses').innerHTML = '';
+  searchHouses('');
+}
+// API YASNO без номера віддає лише перші ~20 будинків, тому шукаємо за введеним номером
+async function searchHouses(q){
+  if (!dkStreetId) return [];
   try {
-    const hs = await api('/api/dtek/houses?street=' + streetId);
-    sel.innerHTML = '<option value="">будинок</option>' + hs.map(h => `<option value="${h.id}" ${h.id === selectId ? 'selected' : ''}>${esc(h.name)}</option>`).join('');
-    sel.disabled = !hs.length;
-  } catch(e){ sel.innerHTML = '<option value="">помилка</option>'; dkLoadedStreet = null; toast(e.message, true); }
+    const hs = await api(`/api/dtek/houses?street=${dkStreetId}&q=${encodeURIComponent(q)}`);
+    hs.forEach(x => dkHouseMap[x.name] = x.id);
+    $('#dkHouses').innerHTML = hs.map(x => `<option value="${esc(x.name)}">`).join('');
+    return hs;
+  } catch(e){ toast(e.message, true); return []; }
 }
+$('#dkHouse').addEventListener('input', e => {
+  const v = e.target.value.trim();
+  clearTimeout(dkHTimer);
+  dkHTimer = setTimeout(() => searchHouses(v), 300);
+});
 $('#dkStreet').addEventListener('input', e => {
   const v = e.target.value.trim();
-  if (dkStreetMap[v]) { loadHouses(dkStreetMap[v]); return; }
+  if (dkStreetMap[v]) { selectStreet(dkStreetMap[v]); return; }
   clearTimeout(dkTimer);
   if (v.length < 2) return;
   dkTimer = setTimeout(async () => {
@@ -930,17 +945,24 @@ $('#dkStreet').addEventListener('input', e => {
       const ss = await api('/api/dtek/streets?q=' + encodeURIComponent(v.replace(/^(вул\.?|вулиця|просп\.?|проспект|пров\.?|бульв\.?)\s*/i, '')));
       ss.forEach(x => dkStreetMap[x.name] = x.id);
       $('#dkStreets').innerHTML = ss.map(x => `<option value="${esc(x.name)}">`).join('');
-      if (ss.length === 1 && ss[0].name === v) loadHouses(ss[0].id);
+      if (ss.length === 1 && ss[0].name === v) selectStreet(ss[0].id);
     } catch(err){ toast(err.message, true); }
   }, 350);
 });
-$('#dkStreet').addEventListener('change', e => { const id = dkStreetMap[e.target.value.trim()]; if (id) loadHouses(id); });
+$('#dkStreet').addEventListener('change', e => { const id = dkStreetMap[e.target.value.trim()]; if (id) selectStreet(id); });
 $('#dkSave').onclick = async () => {
-  const street = $('#dkStreet').value.trim(), sid = dkStreetMap[street], sel = $('#dkHouse');
+  const street = $('#dkStreet').value.trim(), sid = dkStreetMap[street], house = $('#dkHouse').value.trim();
   if (!sid) return toast('Вибери вулицю зі списку підказок', true);
-  if (!sel.value) return toast('Вибери будинок', true);
+  if (!house) return toast('Введи номер будинку', true);
+  let hid = dkHouseMap[house];
+  if (!hid) {  // номер введено вручну – шукаємо точний збіг
+    const hs = await searchHouses(house);
+    const m = hs.find(x => x.name.toLowerCase() === house.toLowerCase());
+    if (!m) return toast(`Будинок «${house}» не знайдено на цій вулиці. Вибери варіант з підказок`, true);
+    hid = m.id;
+  }
   try {
-    const r = await api('/api/dtek/address', {street_id:sid, street, house_id:+sel.value, house:sel.options[sel.selectedIndex].text});
+    const r = await api('/api/dtek/address', {street_id:sid, street, house_id:hid, house});
     toast(r.meta && r.meta.ok ? `Група ${r.group}: графік завантажено` : `Група ${r.group}, але графік не завантажився: ${r.meta && r.meta.error}`, !(r.meta && r.meta.ok));
     loadSchedule();
   } catch(e){ toast(e.message, true); }

@@ -42,7 +42,7 @@ import socket
 import time as _time
 from datetime import datetime, timedelta, time as dtime
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR, "data")
