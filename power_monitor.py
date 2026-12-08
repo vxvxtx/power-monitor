@@ -42,7 +42,7 @@ import socket
 import time as _time
 from datetime import datetime, timedelta, time as dtime
 
-__version__ = "1.3.2"
+__version__ = "1.4.0"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR, "data")
@@ -51,6 +51,7 @@ ICON_DIR = os.path.join(DATA_DIR, "icons")
 INTERVALS_FILE = os.path.join(DATA_DIR, "intervals.csv")
 STATE_FILE = os.path.join(DATA_DIR, "state.json")
 SCHEDULE_FILE = os.path.join(DATA_DIR, "schedule.json")
+SCHEDULE_META_FILE = os.path.join(DATA_DIR, "schedule_meta.json")
 GEN_FILE = os.path.join(DATA_DIR, "generator.json")
 LOG_FILE = os.path.join(DATA_DIR, "app.log")
 CONFIG_FILE = os.path.join(APP_DIR, "config.json")
@@ -100,6 +101,13 @@ DEFAULT_CONFIG = {
     "update_repo": "",          # "логін/power-monitor"
     "update_token": "",         # лише для приватного репозиторію (read-only токен)
     "update_auto_check": True,  # перевіряти раз на 6 год
+    # --- графік ДТЕК автоматично (через відкрите API YASNO, Київ)
+    "dtek_auto": False,
+    "dtek_region_id": 25,       # Київ
+    "dtek_dso_id": 902,         # ДТЕК Київські електромережі
+    "dtek_street_id": 0, "dtek_street": "",
+    "dtek_house_id": 0, "dtek_house": "",
+    "dtek_group": "",           # напр. "19.1" – визначається за адресою
 }
 
 log = logging.getLogger("power_monitor")
@@ -612,6 +620,115 @@ def event_vs_plan(plans, a, b, schedule=None):
     if frac <= 0.1:
         return "поза графіком"
     return "частково"
+
+
+# ---------------------------------------------------------------- графік ДТЕК за адресою (YASNO API)
+# Сайт dtek-kem.com.ua захищений від ботів (Incapsula), тому графік беремо з відкритого API YASNO –
+# постачальника групи ДТЕК, який показує ті самі графіки для Києва.
+YASNO_BASE = "https://app.yasno.ua/api/blackout-service/public/shutdowns"
+DTEK_SYNC_MIN = 30
+
+
+def yasno_get(path, params=None, timeout=20):
+    url = YASNO_BASE + path + ("?" + urllib.parse.urlencode(params) if params else "")
+    req = urllib.request.Request(url, headers={"User-Agent": f"PowerMonitor/{__version__}",
+                                               "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def yasno_streets(cfg, query):
+    data = yasno_get("/addresses/v2/streets", {"regionId": cfg["dtek_region_id"], "dsoId": cfg["dtek_dso_id"],
+                                               "query": query})
+    return [{"id": x.get("id"), "name": x.get("value")} for x in data if isinstance(x, dict)][:30]
+
+
+def yasno_houses(cfg, street_id, query=""):
+    data = yasno_get("/addresses/v2/houses", {"regionId": cfg["dtek_region_id"], "streetId": int(street_id),
+                                              "dsoId": cfg["dtek_dso_id"], "query": query})
+    return [{"id": x.get("id"), "name": x.get("value")} for x in data if isinstance(x, dict)][:300]
+
+
+def yasno_group(cfg, street_id, house_id):
+    d = yasno_get("/addresses/v2/group", {"regionId": cfg["dtek_region_id"], "streetId": int(street_id),
+                                          "houseId": int(house_id), "dsoId": cfg["dtek_dso_id"]})
+    if not isinstance(d, dict) or d.get("group") is None or d.get("subgroup") is None:
+        raise ValueError("Для цієї адреси не знайдено групу відключень")
+    return f"{d['group']}.{d['subgroup']}"
+
+
+def _min_hhmm(m):
+    m = max(0, min(1440, int(m)))
+    return f"{m // 60:02d}:{m % 60:02d}"
+
+
+def slots_to_ranges(slots):
+    """Слоти YASNO (хвилини від півночі, type Definite = відключення) -> [["06:00","11:00"], ...]."""
+    iv = sorted((int(x["start"]), int(x["end"])) for x in slots or []
+                if isinstance(x, dict) and x.get("type") == "Definite" and int(x.get("end", 0)) > int(x.get("start", 0)))
+    merged = []
+    for a, b in iv:
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return [[_min_hhmm(a), _min_hhmm(b)] for a, b in merged]
+
+
+def dtek_meta():
+    return load_json(SCHEDULE_META_FILE, {})
+
+
+def dtek_sync(cfg, notify=True):
+    """Завантажує графік групи на сьогодні й завтра і записує в schedule.json."""
+    meta = dtek_meta()
+    meta["checked"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    group = str(cfg.get("dtek_group") or "")
+    try:
+        if not group:
+            raise ValueError("Не задано адресу офісу")
+        data = yasno_get(f"/regions/{int(cfg['dtek_region_id'])}/dsos/{int(cfg['dtek_dso_id'])}/planned-outages")
+        g = data.get(group) if isinstance(data, dict) else None
+        if not isinstance(g, dict):
+            raise ValueError(f"У відповіді немає групи {group}")
+        changed = []
+        statuses = {}
+        with LOCK:
+            sch = load_schedule()
+            for key in ("today", "tomorrow"):
+                day = g.get(key)
+                if not isinstance(day, dict) or not day.get("date"):
+                    continue
+                d = datetime.fromisoformat(str(day["date"]).replace("Z", "+00:00")).date().isoformat()
+                status = day.get("status")
+                statuses[key] = status
+                if status == "ScheduleApplies":
+                    rng = slots_to_ranges(day.get("slots"))
+                elif status == "NoOutages":
+                    rng = []
+                else:
+                    continue  # WaitingForSchedule / EmergencyShutdowns – графік не чіпаємо
+                if sch.get(d) != rng:
+                    changed.append((key, d, rng, d in sch))
+                sch[d] = rng
+            save_json(SCHEDULE_FILE, dict(sorted(sch.items())))
+        meta.update(ok=True, error=None, group=group, updatedOn=g.get("updatedOn"), statuses=statuses,
+                    synced=meta["checked"])
+        save_json(SCHEDULE_META_FILE, meta)
+        if notify and changed:
+            name = cfg.get("office_name", "Офіс")
+            for key, d, rng, existed in changed:
+                when = "сьогодні" if key == "today" else "завтра"
+                hours = ", ".join(f"{a}–{b}" for a, b in rng) or "відключень не заплановано"
+                verb = "оновлено графік" if existed else "графік"
+                send_telegram(cfg, f"📅 {name}: {verb} ДТЕК на {when} ({d[8:10]}.{d[5:7]}): {hours}")
+        log.info("Графік ДТЕК (група %s) синхронізовано, змін: %d", group, len(changed))
+        return meta
+    except Exception as e:
+        meta.update(ok=False, error=str(e))
+        save_json(SCHEDULE_META_FILE, meta)
+        log.warning("Графік ДТЕК: %s", e)
+        return meta
 
 
 # ---------------------------------------------------------------- генератор
@@ -1247,7 +1364,7 @@ EDITABLE_KEYS = {
     "report_to": str, "report_cc": str, "report_weekday": int, "report_time": str,
     "report_mode": str, "slot_minutes": int, "monthly_report": bool, "open_browser_on_start": bool,
     "web_view_requires_password": bool, "tray_icon": bool,
-    "update_repo": str, "update_token": str, "update_auto_check": bool,
+    "update_repo": str, "update_token": str, "update_auto_check": bool, "dtek_auto": bool,
     "gen_fuel_lph": float, "gen_service_interval_h": int, "gen_hours_at_start": float,
 }
 
@@ -1305,6 +1422,15 @@ def panel_addresses(port):
     return data
 
 
+def dtek_status(cfg):
+    m = dtek_meta()
+    return {"auto": bool(cfg.get("dtek_auto")), "street": cfg.get("dtek_street", ""), "house": cfg.get("dtek_house", ""),
+            "group": cfg.get("dtek_group", ""), "street_id": cfg.get("dtek_street_id", 0),
+            "house_id": cfg.get("dtek_house_id", 0), "ok": m.get("ok"), "error": m.get("error"),
+            "synced": m.get("synced"), "checked": m.get("checked"), "updatedOn": m.get("updatedOn"),
+            "statuses": m.get("statuses", {})}
+
+
 def status_payload(mon, cfg, auth):
     now = datetime.now()
     rows4 = mon.all_rows_with_notes(now)
@@ -1334,6 +1460,7 @@ def status_payload(mon, cfg, auth):
         "send": {k: (iso(v) if isinstance(v, datetime) else v) for k, v in SEND.items()},
         "update": update_json(),
         "addresses": panel_addresses(int(cfg.get("web_port", 8765))),
+        "dtek": dtek_status(cfg),
     }
 
 
@@ -1398,6 +1525,7 @@ def start_send(mon, cfg, kind="week", end=None, ym=None, auto_key=None):
 def monitor_loop(mon, cfg):
     last_gen_check = None
     last_upd_check = None
+    last_dtek = None
     while not STOP.is_set():
         try:
             now = datetime.now()
@@ -1420,6 +1548,10 @@ def monitor_loop(mon, cfg):
                     (last_upd_check is None or (now - last_upd_check).total_seconds() > 6 * 3600):
                 last_upd_check = now
                 threading.Thread(target=check_update, args=(cfg,), daemon=True).start()
+            if cfg.get("dtek_auto") and cfg.get("dtek_group") and \
+                    (last_dtek is None or (now - last_dtek).total_seconds() > DTEK_SYNC_MIN * 60):
+                last_dtek = now
+                threading.Thread(target=dtek_sync, args=(cfg,), daemon=True).start()
         except Exception:
             log.exception("Помилка в циклі моніторингу")
         STOP.wait(max(2, int(cfg.get("poll_sec", POLL_SEC))))
@@ -1576,6 +1708,13 @@ def make_handler(mon, cfg):
                     end_d = datetime.strptime(q["end"], "%Y-%m-%d") if q.get("end") else None
                     with LOCK:
                         return self._send(200, stats_payload(mon, days, end_d))
+                if u.path == "/api/dtek/streets":
+                    q = (q.get("q") or "").strip()
+                    return self._send(200, yasno_streets(cfg, q) if len(q) >= 2 else [])
+                if u.path == "/api/dtek/houses":
+                    return self._send(200, yasno_houses(cfg, q["street"], q.get("q", "")))
+                if u.path == "/api/dtek":
+                    return self._send(200, dtek_status(cfg))
                 if u.path == "/api/schedule":
                     return self._send(200, load_schedule())
                 if u.path == "/api/generator":
@@ -1647,6 +1786,23 @@ def make_handler(mon, cfg):
                 if p == "/api/generator":
                     with LOCK:
                         mon.set_generator(bool(data.get("on")), ac_online())
+                    return self._send(200, {"ok": True})
+                if p == "/api/dtek/address":
+                    sid, hid = int(data["street_id"]), int(data["house_id"])
+                    group = yasno_group(cfg, sid, hid)
+                    with LOCK:
+                        cfg.update(dtek_street_id=sid, dtek_street=str(data.get("street", ""))[:120],
+                                   dtek_house_id=hid, dtek_house=str(data.get("house", ""))[:30],
+                                   dtek_group=group, dtek_auto=True)
+                        save_json(CONFIG_FILE, cfg)
+                    meta = dtek_sync(cfg, notify=False)
+                    return self._send(200, {"ok": True, "group": group, "meta": meta})
+                if p == "/api/dtek/sync":
+                    return self._send(200, dtek_sync(cfg, notify=False))
+                if p == "/api/dtek/auto":
+                    with LOCK:
+                        cfg["dtek_auto"] = bool(data.get("on"))
+                        save_json(CONFIG_FILE, cfg)
                     return self._send(200, {"ok": True})
                 if p == "/api/generator/service":
                     gen_add_service(data["hours"], str(data.get("note", "")).strip())
