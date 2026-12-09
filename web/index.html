@@ -225,6 +225,11 @@ textarea:focus{border-color:#86efac;box-shadow:0 0 0 3px rgba(34,197,94,.15)}
 .badge.bat{background:#ede9fe;color:#6d28d9}
 .btn.bat-on{background:#fff;color:#6d28d9;border-color:#fff}
 .hero .r .acts{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
+.cmt{display:inline-flex;align-items:center;gap:6px;background:#fef9c3;color:#713f12;border:1px solid #fde68a;border-radius:8px;padding:2px 8px;font-size:12px;margin:2px 4px 2px 0;max-width:420px}
+.cmt.x{background:#f1f5f9;color:#334155;border-color:#e2e8f0}
+.chk{display:flex;align-items:flex-start;gap:8px;font-size:13px;margin:4px 0 8px;cursor:pointer}
+.chk input{margin-top:3px}
+.modal textarea{min-height:80px}
 </style>
 </head>
 <body>
@@ -307,6 +312,7 @@ textarea:focus{border-color:#86efac;box-shadow:0 0 0 3px rgba(34,197,94,.15)}
         <h3>Останні події
           <span class="right">
             <a class="btn" href="/export.csv"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>Експорт Excel</a>
+            <button class="btn edit-only" id="cmtBtn1">💬 Коментар</button>
             <a class="btn" href="#journal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>Весь журнал</a>
           </span>
         </h3>
@@ -324,9 +330,14 @@ textarea:focus{border-color:#86efac;box-shadow:0 0 0 3px rgba(34,197,94,.15)}
           <button class="btn" id="jShow">Показати</button>
           <span style="flex:1"></span>
           <a class="btn" href="/export.csv"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>Експорт</a>
+          <button class="btn edit-only" id="cmtBtn2">💬 Додати коментар</button>
           <button class="btn primary edit-only" id="jAdd"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>Додати / виправити період</button>
         </div>
-        <table><thead><tr><th>Стан</th><th>Початок</th><th>Кінець</th><th>Тривалість</th><th>Примітка</th><th></th></tr></thead><tbody id="jBody"></tbody></table>
+        <table><thead><tr><th>Стан</th><th>Початок</th><th>Кінець</th><th>Тривалість</th><th>Примітка / коментар</th><th></th></tr></thead><tbody id="jBody"></tbody></table>
+      </div>
+      <div class="card mt">
+        <h3>💬 Коментарі за період</h3>
+        <table><thead><tr><th>Період</th><th>Коментар</th><th></th></tr></thead><tbody id="cBody"></tbody></table>
       </div>
     </section>
 
@@ -530,6 +541,18 @@ textarea:focus{border-color:#86efac;box-shadow:0 0 0 3px rgba(34,197,94,.15)}
 </div>
 
 <!-- модальне вікно -->
+<div class="overlay" id="ovCmt">
+  <div class="modal">
+    <h3>💬 Коментар до періоду</h3>
+    <p>Наприклад: «Працював електрик, офіс знеструмлений». Коментар з'явиться в журналі, на огляді та у звітах.</p>
+    <div class="f"><label>Початок</label><input type="datetime-local" id="cStart" step="60"></div>
+    <div class="f"><label>Кінець</label><input type="datetime-local" id="cEnd" step="60"></div>
+    <div class="f"><label>Коментар</label><textarea id="cText" maxlength="500" placeholder="Що сталося"></textarea></div>
+    <label class="chk"><input type="checkbox" id="cOutage"><span>Позначити цей період як «Світла немає»<br><span class="note">якщо програма не зафіксувала відключення сама (наприклад, ноут живився від іншої лінії)</span></span></label>
+    <label class="chk"><input type="checkbox" id="cExcl"><span>Відключення не від ДТЕК (роботи в офісі, аварія в будівлі)<br><span class="note">цей час не рахуватиметься як «поза графіком ДТЕК»</span></span></label>
+    <div class="acts"><button class="btn" data-close="ovCmt">Скасувати</button><button class="btn primary" id="cSave">Зберегти</button></div>
+  </div>
+</div>
 <div class="overlay" id="ov">
   <div class="modal">
     <h3>Виправити період</h3>
@@ -714,7 +737,7 @@ async function loadStatus(){
   planStrip($('#planToday'), S.plan_today, ymd(now));
   legend($('#legend1'), S.plan_today.length > 0);
   $('#recent').innerHTML = S.recent.length ? S.recent.map(r => `<tr>
-      <td>${stDot(r.code)}${r.note ? ' <span class="note">*</span>' : ''}</td>
+      <td>${stDot(r.code)}${r.note ? ' <span class="note">*</span>' : ''}${(r.comments || []).map(t => `<br><span class="cmt">💬 ${esc(t)}</span>`).join('')}</td>
       <td>${shortWhen(pd(r.start))}</td>
       <td>${r.ongoing ? '<span class="now">зараз</span>' : shortWhen(pd(r.end))}</td>
       <td>${fmtDur(r.dur)}</td></tr>`).join('') : '<tr><td colspan="4" class="empty">Подій ще немає</td></tr>';
@@ -759,15 +782,47 @@ async function loadJournal(){
     <td>${dm(pd(r.start))} ${hm(pd(r.start))}</td>
     <td>${r.ongoing ? '<span class="now">зараз</span>' : dm(pd(r.end)) + ' ' + hm(pd(r.end))}</td>
     <td>${fmtDur(r.dur)}</td>
-    <td class="note">${esc(r.note)}</td>
-    <td style="text-align:right">${canEdit ? `<button class="iconbtn" data-e="${i}" title="Змінити"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4z"/></svg></button>` : ''}</td>
+    <td class="note">${esc(r.note)}${(r.comments || []).map(t => `<span class="cmt">💬 ${esc(t)}</span>`).join('')}</td>
+    <td style="text-align:right;white-space:nowrap">${canEdit ? `<button class="iconbtn" data-c="${i}" title="Додати коментар до цього періоду">💬</button><button class="iconbtn" data-e="${i}" title="Змінити"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4z"/></svg></button>` : ''}</td>
   </tr>`).join('') : '<tr><td colspan="6" class="empty">За цей період записів немає</td></tr>';
+  const cs = await api(`/api/comments?from=${$('#jFrom').value}&to=${$('#jTo').value}`);
+  $('#cBody').innerHTML = cs.length ? cs.map(c => `<tr>
+    <td style="white-space:nowrap">${dm(pd(c.start))} ${hm(pd(c.start))} – ${ymd(pd(c.start)) === ymd(pd(c.end)) ? '' : dm(pd(c.end)) + ' '}${hm(pd(c.end))}</td>
+    <td><span class="cmt ${c.exclude_dtek ? 'x' : ''}">💬 ${esc(c.text)}</span>${c.exclude_dtek ? ' <span class="note">не враховується в порівнянні з ДТЕК</span>' : ''}</td>
+    <td style="text-align:right">${canEdit ? `<button class="iconbtn" data-del="${esc(c.id)}" title="Видалити коментар">✕</button>` : ''}</td>
+  </tr>`).join('') : '<tr><td colspan="3" class="empty">Коментарів за цей період немає</td></tr>';
 }
-$('#jBody').addEventListener('click', e => { const b = e.target.closest('[data-e]'); if (b) editRow(window._rows[b.dataset.e]); });
+$('#jBody').addEventListener('click', e => {
+  const b = e.target.closest('[data-e]'); if (b) return editRow(window._rows[b.dataset.e]);
+  const c = e.target.closest('[data-c]'); if (c) { const r = window._rows[c.dataset.c]; openComment(pd(r.start), pd(r.end), r.code === 'GRID'); }
+});
+$('#cBody').addEventListener('click', async e => {
+  const b = e.target.closest('[data-del]'); if (!b || !confirm('Видалити коментар?')) return;
+  try { await api('/api/comments/delete', {id:b.dataset.del}); toast('Коментар видалено'); loadJournal(); } catch(err){ toast(err.message, true); }
+});
 $('#jBody').addEventListener('dblclick', e => { const tr = e.target.closest('tr[data-i]'); if (tr && canEdit) editRow(window._rows[tr.dataset.i]); });
 $('#jShow').onclick = loadJournal;
 $('#jAdd').onclick = () => { const n = new Date(); openModal('OUTAGE', new Date(n - 3600e3), n); };
 function editRow(r){ openModal(r.code, pd(r.start), pd(r.end)); }
+
+/* ---------------- коментарі */
+function openComment(a, b, suggestOutage){
+  const n = new Date();
+  a = a || new Date(n - 1800e3); b = b || n;
+  $('#cStart').value = local(a); $('#cEnd').value = local(b); $('#cText').value = '';
+  $('#cOutage').checked = !!suggestOutage; $('#cExcl').checked = false;
+  $('#ovCmt').classList.add('show'); setTimeout(() => $('#cText').focus(), 50);
+}
+$('#cmtBtn1').onclick = () => openComment();
+$('#cmtBtn2').onclick = () => openComment();
+$('#cSave').onclick = async () => {
+  try {
+    await api('/api/comments', {start:$('#cStart').value, end:$('#cEnd').value, text:$('#cText').value,
+                                mark_outage:$('#cOutage').checked, exclude_dtek:$('#cExcl').checked});
+    $('#ovCmt').classList.remove('show'); toast('Коментар збережено');
+    loadStatus(); if ((location.hash || '') === '#journal') loadJournal();
+  } catch(e){ toast(e.message, true); }
+};
 
 /* ---------------- модальне вікно */
 let mState = 'OUTAGE';

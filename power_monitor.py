@@ -46,7 +46,7 @@ import socket
 import time as _time
 from datetime import datetime, timedelta, time as dtime
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR, "data")
@@ -56,6 +56,7 @@ INTERVALS_FILE = os.path.join(DATA_DIR, "intervals.csv")
 STATE_FILE = os.path.join(DATA_DIR, "state.json")
 SCHEDULE_FILE = os.path.join(DATA_DIR, "schedule.json")
 SCHEDULE_META_FILE = os.path.join(DATA_DIR, "schedule_meta.json")
+COMMENTS_FILE = os.path.join(DATA_DIR, "comments.json")
 GEN_FILE = os.path.join(DATA_DIR, "generator.json")
 LOG_FILE = os.path.join(DATA_DIR, "app.log")
 CONFIG_FILE = os.path.join(APP_DIR, "config.json")
@@ -254,6 +255,7 @@ class Monitor:
         self.state = None
         self.since = now
         self.backup = None   # None | GENERATOR | BATTERY – ручна мітка резервного живлення
+        self.backup_ac_seen = False  # чи заряджався ноут від резерву (тоді зникнення зарядки = резерв зупинився)
         self._pending = None
         self._pending_count = 0
         self._pending_since = None
@@ -288,6 +290,7 @@ class Monitor:
             "last_seen": now.strftime(TIME_FMT),
             "generator": self.backup == GENERATOR,
             "backup": self.backup,
+            "backup_ac_seen": self.backup_ac_seen,
             "last_report": self.last_report,
             "last_monthly": self.last_monthly,
         })
@@ -304,6 +307,7 @@ class Monitor:
             return
         b = s.get("backup")
         self.backup = b if b in BACKUPS else (GENERATOR if s.get("generator") else None)
+        self.backup_ac_seen = bool(s.get("backup_ac_seen", False))
         self.last_report = s.get("last_report")
         self.last_monthly = s.get("last_monthly")
         if state is None:
@@ -323,7 +327,10 @@ class Monitor:
 
     def _detected_state(self, ac):
         if self.backup:
-            return self.backup  # ручна мітка має пріоритет
+            # Ноут живився від резерву, а тепер зарядки немає – генератор/станція зупинились
+            if ac is False and self.backup_ac_seen:
+                return OUTAGE
+            return self.backup  # інакше ручна мітка має пріоритет
         return GRID if ac else OUTAGE
 
     def _switch(self, new_state, at):
@@ -331,6 +338,10 @@ class Monitor:
         if old_state is not None:
             self._write_interval(old_state, old_since, at)
         self.state, self.since = new_state, at
+        if new_state == OUTAGE and self.backup:
+            # резерв зупинився сам – знімаємо мітку, далі стан знову визначає зарядка
+            log.info("Резерв %s зупинився о %s", self.backup, at)
+            self.backup, self.backup_ac_seen = None, False
         self._notify(old_state, old_since, new_state, at)
 
     def _notify(self, old, old_since, new, at):
@@ -338,7 +349,11 @@ class Monitor:
             return  # старт програми – не сповіщаємо
         name = self.cfg.get("office_name", "Офіс")
         t = at.strftime("%H:%M")
-        if new == OUTAGE:
+        if new == OUTAGE and old == GENERATOR:
+            msg = f"⚠️ {name}: генератор зупинився о {t} – офіс без живлення"
+        elif new == OUTAGE and old == BATTERY:
+            msg = f"⚠️ {name}: {LABELS[BATTERY][4:]} вимкнувся/розрядився о {t} – офіс без живлення"
+        elif new == OUTAGE:
             msg = f"🔴 {name}: світло зникло о {t}"
         elif new == GRID:
             msg = f"🟢 {name}: світло з'явилося о {t}"
@@ -357,6 +372,8 @@ class Monitor:
         """Викликається кожні poll_sec секунд."""
         now = now or datetime.now()
         self.last_ac = ac
+        if self.backup and ac and not self.backup_ac_seen:
+            self.backup_ac_seen = True  # ноут заряджається від резерву – тепер можемо помітити його зупинку
         if ac is None and not self.backup:
             self._save(now)  # не змогли прочитати – стан не чіпаємо
             return
@@ -382,6 +399,7 @@ class Monitor:
         if ac is not None:
             self.last_ac = ac
         self.backup = kind
+        self.backup_ac_seen = bool(kind and self.last_ac)
         self._pending = None
         if kind:
             if self.state != kind:
@@ -630,6 +648,72 @@ def compare_period(rows, plans, a, b):
                  for st, ra, rb in rows if st == GRID for pa, pb in plans if pb > a and pa < b)
     return {"planned": planned, "actual": actual, "matched": matched,
             "unplanned": max(0.0, actual - matched), "missed": missed}
+
+
+# ---------------------------------------------------------------- коментарі до періодів
+def load_comments():
+    out = []
+    for c in load_json(COMMENTS_FILE, []):
+        try:
+            out.append(dict(c, _a=datetime.strptime(c["start"], TIME_FMT), _b=datetime.strptime(c["end"], TIME_FMT)))
+        except Exception:
+            continue
+    out.sort(key=lambda c: c["_a"])
+    return out
+
+
+def save_comments(items):
+    save_json(COMMENTS_FILE, [{k: v for k, v in c.items() if not k.startswith("_")} for c in items])
+
+
+def add_comment(a, b, text, exclude_dtek=False):
+    text = (text or "").strip()
+    if not text:
+        raise ValueError("Введіть текст коментаря")
+    if b <= a:
+        raise ValueError("Кінець має бути пізніше за початок")
+    items = load_comments()
+    c = {"id": secrets.token_hex(6), "start": a.strftime(TIME_FMT), "end": b.strftime(TIME_FMT),
+         "text": text[:500], "exclude_dtek": bool(exclude_dtek), "created": datetime.now().strftime(TIME_FMT)}
+    items.append(dict(c, _a=a, _b=b))
+    save_comments(items)
+    log.info("Коментар %s – %s: %s", a, b, text[:80])
+    return c
+
+
+def comments_in(comments, a, b):
+    return [c for c in comments if c["_b"] > a and c["_a"] < b]
+
+
+def comment_json(c):
+    return {"id": c["id"], "start": c["start"].replace(" ", "T"), "end": c["end"].replace(" ", "T"),
+         "text": c["text"], "exclude_dtek": c.get("exclude_dtek", False)}
+
+
+def rows_for_compare(rows, comments=None):
+    """Для порівняння з графіком ДТЕК вирізаємо періоди, позначені «не від ДТЕК» (роботи в офісі тощо)."""
+    excl = [(c["_a"], c["_b"]) for c in (comments if comments is not None else load_comments()) if c.get("exclude_dtek")]
+    if not excl:
+        return rows
+    out = []
+    for st, a, b in rows:
+        if st not in NO_GRID:
+            out.append((st, a, b))
+            continue
+        parts = [(a, b)]
+        for ea, eb in excl:
+            nxt = []
+            for pa, pb in parts:
+                if eb <= pa or ea >= pb:
+                    nxt.append((pa, pb))
+                    continue
+                if pa < ea:
+                    nxt.append((pa, ea))
+                if eb < pb:
+                    nxt.append((eb, pb))
+            parts = nxt
+        out.extend((st, pa, pb) for pa, pb in parts if pb > pa)
+    return out
 
 
 def compare_over(rows, schedule, a, b):
@@ -941,6 +1025,20 @@ def _write_report_csv(path, rows, notes, start, end):
                         fmt_dur(secs), round(secs / 60, 1), notes.get((a, b), "")])
 
 
+def comments_html(comments):
+    if not comments:
+        return ""
+    td_left = _TD.replace("text-align:center", "text-align:left")
+    excl = ' <span style="color:#777;">(не враховано в порівнянні з ДТЕК)</span>'
+    trs = []
+    for c in comments:
+        period = f"{WEEKDAYS_UA[c['_a'].weekday()]} {c['_a']:%d.%m %H:%M} – {c['_b']:%H:%M}"
+        text = html_mod.escape(c["text"]) + (excl if c.get("exclude_dtek") else "")
+        trs.append(f"<tr><td {_TD}>{period}</td><td {td_left}>{text}</td></tr>")
+    return (f'<h3 style="margin:18px 0 6px 0;">Коментарі</h3><table cellspacing="0" style="border-collapse:collapse;">'
+            f"<tr><th {_TH}>Період</th><th {_TH}>Коментар</th></tr>{''.join(trs)}</table>")
+
+
 def build_report(mon, cfg, end=None):
     """Тижневий звіт: (subject, html, csv_path) за 7 днів, що закінчуються end."""
     end = end or datetime.now()
@@ -950,7 +1048,9 @@ def build_report(mon, cfg, end=None):
     notes = {(a, b): nt for st, a, b, nt in mon.read_rows() if nt}
     schedule = load_schedule()
     plans = plan_intervals(schedule, start, end)
-    cmp_tot = compare_over(rows, schedule, start, end)
+    comments = comments_in(load_comments(), start, end)
+    crows = rows_for_compare(rows, comments)
+    cmp_tot = compare_over(crows, schedule, start, end)
     has_plan = cmp_tot is not None
     office = html_mod.escape(cfg.get("office_name", "Офіс"))
 
@@ -962,7 +1062,7 @@ def build_report(mon, cfg, end=None):
         for k in totals:
             totals[k] += acc[k]
         total_cnt += cnt
-        cmp = compare_over(rows, schedule, d0, min(d0 + timedelta(days=1), end)) if has_plan else None
+        cmp = compare_over(crows, schedule, d0, min(d0 + timedelta(days=1), end)) if has_plan else None
         day_rows.append((f"{WEEKDAYS_UA[d0.weekday()]} {d0:%d.%m}", acc, cnt, cmp))
 
     def srow(label, acc, cnt, cmp, bold=False):
@@ -984,7 +1084,8 @@ def build_report(mon, cfg, end=None):
                + "</table>")
 
     events = [r for r in rows if r[0] in NO_GRID]
-    ev_heads = ["№", "Подія", "Початок", "Кінець", "Тривалість"] + (["Графік ДТЕК"] if has_plan else [])
+    ev_heads = ["№", "Подія", "Початок", "Кінець", "Тривалість"] + (["Графік ДТЕК"] if has_plan else []) \
+        + (["Коментар"] if comments else [])
     ev_rows = []
     for n, (st, a, b) in enumerate(events, 1):
         ongoing = st == mon.state and a == mon.since
@@ -994,7 +1095,11 @@ def build_report(mon, cfg, end=None):
         if has_plan:
             v = event_vs_plan(plans, a, b, schedule) or "—"
             color = {"поза графіком": "#c62828", "частково": "#c77700"}.get(v, "#222")
+            if any(c.get("exclude_dtek") and c["_a"] <= a and c["_b"] >= b for c in comments):
+                v, color = "не від ДТЕК", "#555"
             cells.append(f'<span style="color:{color};">{v}</span>')
+        if comments:
+            cells.append(html_mod.escape("; ".join(c["text"] for c in comments_in(comments, a, b))) or "—")
         ev_rows.append("<tr>" + "".join(f"<td {_TD}>{c}</td>" for c in cells) + "</tr>")
     ev_html = (f'<table cellspacing="0" style="border-collapse:collapse;"><tr>'
                + "".join(f"<th {_TH}>{h}</th>" for h in ev_heads) + "</tr>"
@@ -1019,6 +1124,7 @@ def build_report(mon, cfg, end=None):
             + grid_html(rows, start, 7, end, int(cfg.get("slot_minutes", 15)), plans)
             + '<h3 style="margin:18px 0 6px 0;">Підсумок по днях</h3>' + summary
             + '<h3 style="margin:18px 0 6px 0;">Відключення та робота генератора</h3>' + ev_html
+            + comments_html(comments)
             + gen_block_html(ginfo))
     html = _report_shell(f"Звіт про електропостачання – {office}",
                          f"Період: {start:%d.%m.%Y} – {end:%d.%m.%Y %H:%M}", body)
@@ -1039,7 +1145,9 @@ def build_monthly_report(mon, cfg, year, month):
     notes = {(a, b): nt for st, a, b, nt in mon.read_rows() if nt}
     schedule = load_schedule()
     plans = plan_intervals(schedule, start, nxt - timedelta(days=1))
-    cmp_tot = compare_over(rows, schedule, start, end)
+    comments = comments_in(load_comments(), start, end)
+    crows = rows_for_compare(rows, comments)
+    cmp_tot = compare_over(crows, schedule, start, end)
     has_plan = cmp_tot is not None
     office = html_mod.escape(cfg.get("office_name", "Офіс"))
     mname = f"{MONTHS_UA[month - 1]} {year}"
@@ -1057,7 +1165,7 @@ def build_monthly_report(mon, cfg, year, month):
         nog = acc[OUTAGE] + acc[GENERATOR] + acc[BATTERY]
         if worst_day is None or nog > worst_day[1]:
             worst_day = (d0, nog)
-        cmp = compare_over(rows, schedule, d0, min(d0 + timedelta(days=1), end)) if has_plan else None
+        cmp = compare_over(crows, schedule, d0, min(d0 + timedelta(days=1), end)) if has_plan else None
         day_rows.append((d0, acc, cnt, cmp))
     lo = longest(rows, OUTAGE, start, end)
     lph = float(cfg.get("gen_fuel_lph", 0) or 0)
@@ -1096,6 +1204,7 @@ def build_monthly_report(mon, cfg, year, month):
     body = (kv_html + f'<div style="margin:14px 0 6px 0;">{legend_html(has_plan)}</div>'
             + grid_html(rows, start, len(day_rows), end, 30, plans)
             + '<h3 style="margin:18px 0 6px 0;">По днях</h3>' + table
+            + comments_html(comments)
             + gen_block_html(gen_info(all_rows, cfg, end)))
     html = _report_shell(f"Місячний звіт про електропостачання – {office}",
                          f"{mname[0].upper() + mname[1:]} ({start:%d.%m} – {(end - timedelta(seconds=1)):%d.%m.%Y})",
@@ -1516,11 +1625,12 @@ def iso(dt):
     return dt.strftime("%Y-%m-%dT%H:%M:%S") if dt else None
 
 
-def row_json(mon, st, a, b, note, now):
+def row_json(mon, st, a, b, note, now, comments=None):
     ongoing = st == mon.state and a == mon.since
     end = now if ongoing else b
     return {"code": st, "label": LABELS[st], "start": iso(a), "end": iso(end),
-            "dur": (end - a).total_seconds(), "note": note, "ongoing": ongoing}
+            "dur": (end - a).total_seconds(), "note": note, "ongoing": ongoing,
+            "comments": [c["text"] for c in comments_in(comments or [], a, end)]}
 
 
 _ADDR_CACHE = {"t": 0.0, "data": None}
@@ -1569,6 +1679,7 @@ def status_payload(mon, cfg, auth):
     rows4 = mon.all_rows_with_notes(now)
     rows = [(s, a, b) for s, a, b, _ in rows4]
     d0 = day_start(now)
+    cmts = load_comments()
     acc, cnt = day_totals(rows, d0, now)
     plans = plan_intervals(load_schedule(), d0, d0)
     ginfo = gen_info(rows, cfg, now)
@@ -1586,7 +1697,8 @@ def status_payload(mon, cfg, auth):
         "today": acc, "today_outages": cnt,
         "slots": day_slots(rows, d0, now),
         "plan_today": [[iso(a), iso(b)] for a, b in plans],
-        "recent": [row_json(mon, *r, now) for r in rows4[-8:]][::-1],
+        "recent": [row_json(mon, *r, now, comments=cmts) for r in rows4[-8:]][::-1],
+        "comments_today": [comment_json(c) for c in comments_in(cmts, d0, d0 + timedelta(days=1))],
         "poll_sec": int(cfg.get("poll_sec", POLL_SEC)),
         "auth": auth,
         "next_report": iso(last_scheduled(cfg, now) + timedelta(days=7)),
@@ -1607,7 +1719,8 @@ def stats_payload(mon, days, end_date=None):
     out, tot, tot_cnt = [], zero_acc(), 0
     first = today - timedelta(days=days - 1)
     plans_all = plan_intervals(schedule, first, today)
-    cmp_tot = compare_over(rows, schedule, first, now)
+    crows = rows_for_compare(rows)
+    cmp_tot = compare_over(crows, schedule, first, now)
     for i in range(days - 1, -1, -1):
         d0 = today - timedelta(days=i)
         acc, cnt = day_totals(rows, d0, now)
@@ -1618,7 +1731,7 @@ def stats_payload(mon, days, end_date=None):
         out.append({"date": d0.strftime("%Y-%m-%d"), "label": f"{WEEKDAYS_UA[d0.weekday()]} {d0:%d.%m}",
                     "slots": day_slots(rows, d0, now), "totals": acc, "outages": cnt,
                     "plan": [[iso(a), iso(b)] for a, b in plans],
-                    "cmp": compare_over(rows, schedule, d0, min(now, d0 + timedelta(days=1)))})
+                    "cmp": compare_over(crows, schedule, d0, min(now, d0 + timedelta(days=1)))})
     return {"days": out, "totals": tot, "outages": tot_cnt, "cmp": cmp_tot, "has_plan": cmp_tot is not None}
 
 
@@ -1848,7 +1961,8 @@ def make_handler(mon, cfg):
                     d_to = day_start(datetime.strptime(q["to"], "%Y-%m-%d") if q.get("to") else now) \
                         + timedelta(days=1)
                     with LOCK:
-                        rows = [row_json(mon, *r, now) for r in mon.all_rows_with_notes(now)
+                        cm = load_comments()
+                        rows = [row_json(mon, *r, now, comments=cm) for r in mon.all_rows_with_notes(now)
                                 if r[2] > d_from and r[1] < d_to]
                     return self._send(200, rows[::-1])
                 if u.path == "/api/stats":
@@ -1863,6 +1977,11 @@ def make_handler(mon, cfg):
                     return self._send(200, yasno_houses(cfg, q["street"], q.get("q", "")))
                 if u.path == "/api/dtek":
                     return self._send(200, dtek_status(cfg))
+                if u.path == "/api/comments":
+                    now = datetime.now()
+                    d_from = datetime.strptime(q["from"], "%Y-%m-%d") if q.get("from") else day_start(now) - timedelta(days=30)
+                    d_to = day_start(datetime.strptime(q["to"], "%Y-%m-%d") if q.get("to") else now) + timedelta(days=1)
+                    return self._send(200, [comment_json(c) for c in comments_in(load_comments(), d_from, d_to)][::-1])
                 if u.path == "/api/schedule":
                     return self._send(200, load_schedule())
                 if u.path == "/api/generator":
@@ -1971,6 +2090,21 @@ def make_handler(mon, cfg):
                     return self._send(200, {"ok": True})
                 if p == "/api/generator/service":
                     gen_add_service(data["hours"], str(data.get("note", "")).strip())
+                    return self._send(200, {"ok": True})
+                if p == "/api/comments":
+                    a, b = parse_dt(data["start"]), parse_dt(data["end"])
+                    with LOCK:
+                        if data.get("mark_outage"):
+                            mon.override(OUTAGE, a, b, note="позначено вручну (див. коментар)")
+                        c = add_comment(a, b, data.get("text"), data.get("exclude_dtek"))
+                    return self._send(200, {"ok": True, "comment": c})
+                if p == "/api/comments/delete":
+                    with LOCK:
+                        items = load_comments()
+                        left = [c for c in items if c["id"] != data.get("id")]
+                        if len(left) == len(items):
+                            raise ValueError("Коментар не знайдено")
+                        save_comments(left)
                     return self._send(200, {"ok": True})
                 if p == "/api/override":
                     with LOCK:
