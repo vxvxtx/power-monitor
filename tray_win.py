@@ -78,7 +78,7 @@ _sig(kernel32.GetModuleHandleW, [wt.LPCWSTR], wt.HMODULE)
 
 class Tray:
     def __init__(self, icons, get_state, on_open, on_toggle_gen, on_send_report, on_quit, logger=None,
-                 on_toggle_bat=None):
+                 on_toggle_bat=None, get_message=None):
         self.icon_paths = icons          # {код стану: шлях до .ico}
         self.get_state = get_state       # -> {"code", "tip", "generator", "label"}
         self.on_open = on_open
@@ -86,6 +86,7 @@ class Tray:
         self.on_send_report = on_send_report
         self.on_quit = on_quit
         self.on_toggle_bat = on_toggle_bat
+        self.get_message = get_message   # -> (заголовок, текст) або None – довільні сповіщення
         self.log = logger
         self.hwnd = None
         self.hicons = {}
@@ -193,6 +194,11 @@ class Tray:
                 return 0
             if msg == WM_TIMER:
                 self._refresh()
+                if self.get_message:
+                    m = self.get_message()
+                    if m:
+                        st = self.get_state()
+                        self._apply(NIM_MODIFY, st, m)
                 return 0
             if msg == self._taskbar_created:  # Провідник перезапустився – повертаємо значок
                 self._last = None

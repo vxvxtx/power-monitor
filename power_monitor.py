@@ -17,6 +17,7 @@ Power Monitor – моніторинг світла в офісі за стан�
          python  power_monitor.py --report     – згенерувати тижневий звіт
          python  power_monitor.py --make-icons – створити іконки (для інсталятора)
 """
+import collections
 import csv
 import ctypes
 import glob
@@ -46,7 +47,7 @@ import socket
 import time as _time
 from datetime import datetime, timedelta, time as dtime
 
-__version__ = "1.8.0"
+__version__ = "1.8.1"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR, "data")
@@ -58,6 +59,7 @@ SCHEDULE_FILE = os.path.join(DATA_DIR, "schedule.json")
 SCHEDULE_META_FILE = os.path.join(DATA_DIR, "schedule_meta.json")
 COMMENTS_FILE = os.path.join(DATA_DIR, "comments.json")
 USERS_FILE = os.path.join(DATA_DIR, "users.json")
+ACCESS_LOG_FILE = os.path.join(DATA_DIR, "access_log.json")
 SESSIONS_FILE = os.path.join(DATA_DIR, "sessions.json")
 GEN_FILE = os.path.join(DATA_DIR, "generator.json")
 LOG_FILE = os.path.join(DATA_DIR, "app.log")
@@ -121,6 +123,7 @@ DEFAULT_CONFIG = {
     "web_view_requires_password": False,
     "open_browser_on_start": True,
     "tray_icon": True,
+    "notify_access": True,      # сповіщати про реєстрацію, входи й невдалі спроби (трей + Telegram)
     # --- оновлення з GitHub Releases
     "update_repo": "",          # "логін/power-monitor"
     "update_token": "",         # лише для приватного репозиторію (read-only токен)
@@ -1621,7 +1624,7 @@ EDITABLE_KEYS = {
     "report_to": str, "report_cc": str, "report_weekday": int, "report_time": str,
     "report_mode": str, "mail_method": str, "smtp_host": str, "smtp_port": int, "smtp_security": str,
     "smtp_user": str, "smtp_password": str, "smtp_from": str, "smtp_verify": bool, "slot_minutes": int, "monthly_report": bool, "open_browser_on_start": bool,
-    "web_view_requires_password": bool, "tray_icon": bool,
+    "web_view_requires_password": bool, "tray_icon": bool, "notify_access": bool,
     "update_repo": str, "update_token": str, "update_auto_check": bool, "dtek_auto": bool,
     "gen_fuel_lph": float, "gen_service_interval_h": int, "gen_hours_at_start": float, "battery_name": str,
 }
@@ -2001,6 +2004,41 @@ def user_by_id(uid):
     return None
 
 
+# ---------------------------------------------------------------- сповіщення про доступ
+TRAY_MSGS = collections.deque(maxlen=20)   # (заголовок, текст) – трей показує по одному
+VISIT_GAP_MIN = 60          # «відкрив панель», якщо до цього не заходив годину
+FAIL_ALERT_AT = 5           # стільки невдалих спроб поспіль – сповіщення
+_SEEN = {}                  # user_id -> останній запит
+_STARTED = datetime.now()
+
+
+def access_event(cfg, kind, who, ip, text):
+    """Запис у журнал доступу + сповіщення в трей і Telegram."""
+    now = datetime.now()
+    try:
+        with LOCK:
+            items = load_json(ACCESS_LOG_FILE, [])
+            items.append({"at": now.strftime(TIME_FMT), "kind": kind, "who": who, "ip": ip, "text": text})
+            save_json(ACCESS_LOG_FILE, items[-300:])
+    except Exception as e:
+        log.warning("Журнал доступу: %s", e)
+    log.info("Доступ: %s", text)
+    if cfg.get("notify_access", True):
+        icon = {"register": "🆕", "login": "🔑", "visit": "👤", "fail": "⚠️", "block": "⛔"}.get(kind, "ℹ️")
+        TRAY_MSGS.append(("Моніторинг світла – доступ", f"{icon} {text}"))
+        send_telegram(cfg, f"{icon} {cfg.get('office_name', 'Офіс')}: {text}\n{now:%d.%m %H:%M}, з {ip}")
+
+
+def track_visit(cfg, user, ip):
+    now = datetime.now()
+    last = _SEEN.get(user["id"])
+    _SEEN[user["id"]] = now
+    if last is None and (now - _STARTED).total_seconds() < 180:
+        return  # програму щойно перезапустили – відкриті вкладки не вважаємо новими входами
+    if last is None or (now - last).total_seconds() > VISIT_GAP_MIN * 60:
+        access_event(cfg, "visit", user["name"], ip, f"{user['name']} відкрив(ла) панель")
+
+
 def make_handler(mon, cfg):
     from http.server import BaseHTTPRequestHandler
     load_sessions()
@@ -2114,8 +2152,15 @@ def make_handler(mon, cfg):
                 if not self._can_view():
                     return self._err(401, "Потрібен вхід")
                 if u.path == "/api/status":
+                    sess = self._session()
+                    if sess and sess.get("user") and not self._local():
+                        track_visit(cfg, sess["user"], self.client_address[0])
                     with LOCK:
                         return self._send(200, status_payload(mon, cfg, self._auth()))
+                if u.path == "/api/access_log":
+                    if not self._local():
+                        return self._err(403, "Лише на ноутбуці з моніторингом")
+                    return self._send(200, {"items": list(reversed(load_json(ACCESS_LOG_FILE, [])[-50:]))})
                 if u.path == "/api/intervals":
                     now = datetime.now()
                     d_from = datetime.strptime(q["from"], "%Y-%m-%d") if q.get("from") \
@@ -2210,11 +2255,22 @@ def make_handler(mon, cfg):
                     if ok:
                         FAILS.pop(ip, None)
                         tok = new_session(uid)
-                        log.info("Вхід: %s з %s", login or "спільний пароль", ip)
+                        who = u["name"] if login else "спільний пароль"
+                        if uid:
+                            _SEEN[uid] = datetime.now()
+                        access_event(cfg, "login", who, ip,
+                                     f"{u['name']} ({u['login']}) увійшов(ла) в панель" if login
+                                     else "Вхід у панель за спільним паролем")
                         return self._send(200, {"ok": True}, extra={"Set-Cookie": self._cookie(tok)})
                     cnt += 1
                     FAILS[ip] = [cnt, datetime.now() + timedelta(minutes=5) if cnt >= 8 else None]
                     log.warning("Невдалий вхід (%s) з %s", login or "спільний пароль", ip)
+                    if cnt == FAIL_ALERT_AT:
+                        access_event(cfg, "fail", login or "", ip,
+                                     f"{cnt} невдалих спроб входу поспіль"
+                                     + (f" (логін «{login[:32]}»)" if login else " (спільний пароль)") + f" з {ip}")
+                    elif cnt == 8:
+                        access_event(cfg, "block", login or "", ip, f"Вхід з {ip} заблоковано на 5 хв після 8 невдалих спроб")
                     STOP.wait(1)
                     return self._err(403, "Невірний логін або пароль" if login else "Невірний пароль")
                 if p == "/api/logout":
@@ -2235,6 +2291,10 @@ def make_handler(mon, cfg):
                         FAILS[ip] = [cnt + 1, datetime.now() + timedelta(minutes=5) if cnt + 1 >= 8 else None]
                         raise
                     tok = new_session(u["id"])
+                    _SEEN[u["id"]] = datetime.now()
+                    access_event(cfg, "register", u["name"], ip,
+                                 f"Новий користувач: {u['name']} ({u['login']}) зареєструвався за запрошенням"
+                                 + (f" «{u['invite_note']}»" if u.get("invite_note") else ""))
                     return self._send(200, {"ok": True, "name": u["name"]}, extra={"Set-Cookie": self._cookie(tok)})
                 if not self._can_edit():
                     return self._err(403, "Для змін увійдіть з паролем (або працюйте на ноутбуці з моніторингом)")
@@ -2439,7 +2499,8 @@ def run_tray(mon, cfg, url, srv):
         threading.Thread(target=srv.shutdown, daemon=True).start()
 
     tray = Tray(icons, get_state, on_open=lambda: open_ui(url), on_toggle_gen=toggle_gen,
-                on_send_report=send_week, on_quit=quit_app, logger=log, on_toggle_bat=toggle_bat)
+                on_send_report=send_week, on_quit=quit_app, logger=log, on_toggle_bat=toggle_bat,
+                get_message=lambda: TRAY_MSGS.popleft() if TRAY_MSGS else None)
     CONTROL["quit"] = tray.stop
     tray.run()
 

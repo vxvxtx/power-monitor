@@ -540,6 +540,10 @@ textarea:focus{border-color:#86efac;box-shadow:0 0 0 3px rgba(34,197,94,.15)}
         <div id="invOut"></div>
         <table class="mt"><thead><tr><th>Ім'я</th><th>Логін</th><th>Створено</th><th>Останній вхід</th><th>Стан</th><th></th></tr></thead><tbody id="usrBody"></tbody></table>
         <div id="invList"></div>
+        <div class="form mt"><label>Сповіщати про входи</label><label class="switch"><input type="checkbox" id="ntfAcc"><span></span></label>
+          <div class="hint">Реєстрація, вхід, відкриття панелі (якщо не заходив годину), 5 невдалих спроб входу – спливаюче повідомлення біля годинника і Telegram (якщо налаштований)</div></div>
+        <h4 class="mt" style="margin-bottom:6px">Журнал доступу</h4>
+        <table><thead><tr><th style="width:130px">Коли</th><th>Подія</th><th style="width:140px">IP</th></tr></thead><tbody id="accBody"></tbody></table>
       </div>
       <div class="card mt">
         <form class="form" id="updForm" onsubmit="return false">
@@ -868,6 +872,7 @@ function editRow(r){ openModal(r.code, pd(r.start), pd(r.end)); }
 /* ---------------- користувачі */
 const dmy = s => s ? `${dm(pd(s.replace(' ', 'T')))} ${hm(pd(s.replace(' ', 'T')))}` : '—';
 async function loadUsers(){
+  loadAccess();
   let d; try { d = await api('/api/users'); } catch(e){ return; }
   $('#usrBody').innerHTML = d.users.length ? d.users.map(u => `<tr>
     <td><b>${esc(u.name)}</b>${u.invite_note ? `<br><span class="note">${esc(u.invite_note)}</span>` : ''}</td><td>${esc(u.login)}</td>
@@ -877,6 +882,13 @@ async function loadUsers(){
   </tr>`).join('') : '<tr><td colspan="6" class="empty">Користувачів ще немає – створи запрошення</td></tr>';
   $('#invList').innerHTML = d.invites.length ? '<div class="note" style="margin-top:12px">Невикористані запрошення: ' + d.invites.map(i =>
     `<span class="cmt x">${esc(i.note || 'без примітки')} · до ${dmy(i.expires)} <a href="#" data-ir="${i.id}" title="Відкликати">✕</a></span>`).join('') + '</div>' : '';
+}
+$('#ntfAcc').onchange = async e => { try { await api('/api/config', {notify_access:e.target.checked}); toast('Збережено'); } catch(err){ toast(err.message, true); e.target.checked = !e.target.checked; } };
+const accIcon = {register:'🆕', login:'🔑', visit:'👤', fail:'⚠️', block:'⛔'};
+async function loadAccess(){
+  let d; try { d = await api('/api/access_log'); } catch(e){ return; }
+  $('#accBody').innerHTML = d.items.length ? d.items.map(i => `<tr><td>${dmy(i.at)}</td><td>${accIcon[i.kind] || ''} ${esc(i.text)}</td><td class="note">${esc(i.ip)}</td></tr>`).join('')
+    : '<tr><td colspan="3" class="empty">Подій ще немає</td></tr>';
 }
 $('#invCreate').onclick = async () => {
   try {
@@ -985,6 +997,7 @@ async function loadCfg(){
   const A = S ? S.auth : {password_set:false};
   $('#pwState').innerHTML = A.password_set ? '<span class="badge ok">встановлено</span>' : '<span class="badge">не встановлено</span>';
   $('#viewPw').checked = !!c.web_view_requires_password; $('#viewPw').disabled = !A.login_available;
+  $('#ntfAcc').checked = c.notify_access !== false;
   loadUsers();
 }
 $('#pwSet').onclick = async () => { try { await api('/api/password', {new:$('#pwNew').value}); $('#pwNew').value = ''; toast('Пароль встановлено'); await loadStatus(); loadCfg(); } catch(e){ toast(e.message, true); } };
