@@ -46,7 +46,7 @@ import socket
 import time as _time
 from datetime import datetime, timedelta, time as dtime
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR, "data")
@@ -57,6 +57,8 @@ STATE_FILE = os.path.join(DATA_DIR, "state.json")
 SCHEDULE_FILE = os.path.join(DATA_DIR, "schedule.json")
 SCHEDULE_META_FILE = os.path.join(DATA_DIR, "schedule_meta.json")
 COMMENTS_FILE = os.path.join(DATA_DIR, "comments.json")
+USERS_FILE = os.path.join(DATA_DIR, "users.json")
+SESSIONS_FILE = os.path.join(DATA_DIR, "sessions.json")
 GEN_FILE = os.path.join(DATA_DIR, "generator.json")
 LOG_FILE = os.path.join(DATA_DIR, "app.log")
 CONFIG_FILE = os.path.join(APP_DIR, "config.json")
@@ -256,6 +258,7 @@ class Monitor:
         self.since = now
         self.backup = None   # None | GENERATOR | BATTERY – ручна мітка резервного живлення
         self.backup_ac_seen = False  # чи заряджався ноут від резерву (тоді зникнення зарядки = резерв зупинився)
+        self.actor = None            # хто зробив ручну дію (для сповіщень)
         self._pending = None
         self._pending_count = 0
         self._pending_since = None
@@ -366,6 +369,8 @@ class Monitor:
         if old in NO_GRID:
             lab = LABELS[old]
             msg += f"\n({lab[0].lower() + lab[1:]} тривало {fmt_dur((at - old_since).total_seconds())})"
+        if self.actor:
+            msg += f"\nПозначив(ла): {self.actor}"
         send_telegram(self.cfg, msg)
 
     def tick(self, ac, now=None):
@@ -391,10 +396,19 @@ class Monitor:
             self._pending = None
         self._save(now)
 
-    def set_backup(self, kind, ac=None, now=None):
+    def set_backup(self, kind, ac=None, now=None, actor=None):
         """kind: GENERATOR / BATTERY – працюємо від резерву; None – резерв вимкнули."""
         if kind not in BACKUPS and kind is not None:
             raise ValueError("Невідомий тип резервного живлення")
+        self.actor = actor
+        try:
+            self._set_backup(kind, ac, now)
+        finally:
+            self.actor = None
+        if actor:
+            log.info("Резерв %s позначив(ла) %s", kind, actor)
+
+    def _set_backup(self, kind, ac=None, now=None):
         now = now or datetime.now()
         if ac is not None:
             self.last_ac = ac
@@ -666,7 +680,7 @@ def save_comments(items):
     save_json(COMMENTS_FILE, [{k: v for k, v in c.items() if not k.startswith("_")} for c in items])
 
 
-def add_comment(a, b, text, exclude_dtek=False):
+def add_comment(a, b, text, exclude_dtek=False, author=""):
     text = (text or "").strip()
     if not text:
         raise ValueError("Введіть текст коментаря")
@@ -674,7 +688,8 @@ def add_comment(a, b, text, exclude_dtek=False):
         raise ValueError("Кінець має бути пізніше за початок")
     items = load_comments()
     c = {"id": secrets.token_hex(6), "start": a.strftime(TIME_FMT), "end": b.strftime(TIME_FMT),
-         "text": text[:500], "exclude_dtek": bool(exclude_dtek), "created": datetime.now().strftime(TIME_FMT)}
+         "text": text[:500], "exclude_dtek": bool(exclude_dtek), "created": datetime.now().strftime(TIME_FMT),
+         "author": (author or "")[:60]}
     items.append(dict(c, _a=a, _b=b))
     save_comments(items)
     log.info("Коментар %s – %s: %s", a, b, text[:80])
@@ -687,7 +702,7 @@ def comments_in(comments, a, b):
 
 def comment_json(c):
     return {"id": c["id"], "start": c["start"].replace(" ", "T"), "end": c["end"].replace(" ", "T"),
-         "text": c["text"], "exclude_dtek": c.get("exclude_dtek", False)}
+         "text": c["text"], "exclude_dtek": c.get("exclude_dtek", False), "author": c.get("author", "")}
 
 
 def rows_for_compare(rows, comments=None):
@@ -1033,7 +1048,8 @@ def comments_html(comments):
     trs = []
     for c in comments:
         period = f"{WEEKDAYS_UA[c['_a'].weekday()]} {c['_a']:%d.%m %H:%M} – {c['_b']:%H:%M}"
-        text = html_mod.escape(c["text"]) + (excl if c.get("exclude_dtek") else "")
+        text = html_mod.escape(c["text"]) + (excl if c.get("exclude_dtek") else "") \
+            + (f' <span style="color:#777;">– {html_mod.escape(c["author"])}</span>' if c.get("author") else "")
         trs.append(f"<tr><td {_TD}>{period}</td><td {td_left}>{text}</td></tr>")
     return (f'<h3 style="margin:18px 0 6px 0;">Коментарі</h3><table cellspacing="0" style="border-collapse:collapse;">'
             f"<tr><th {_TH}>Період</th><th {_TH}>Коментар</th></tr>{''.join(trs)}</table>")
@@ -1854,9 +1870,9 @@ def save_config(cfg_live, data):
 
 
 # ---------------------------------------------------------------- веб-панель: доступ
-SESSIONS = {}   # token -> expiry
+SESSIONS = {}   # sha256(token) -> {"uid": id користувача або None (спільний пароль), "exp": iso}
 LOCAL_ONLY_POST = {"/api/config", "/api/password", "/api/update/install", "/api/dtek/address", "/api/dtek/auto",
-                   "/api/mail/test"}
+                   "/api/mail/test", "/api/invites", "/api/invites/revoke", "/api/users/toggle", "/api/users/delete"}
 FAILS = {}      # ip -> [count, locked_until]
 PBKDF2_ITER = 200_000
 
@@ -1876,8 +1892,118 @@ def check_password(pw, stored):
         return False
 
 
+# ---------------------------------------------------------------- користувачі та запрошення
+INVITE_DAYS = 3
+SESSION_DAYS = 30
+LOGIN_RE = re.compile(r"^[a-z0-9._-]{3,32}$")
+
+
+def _sha(t):
+    return hashlib.sha256(str(t).encode("utf-8")).hexdigest()
+
+
+def load_users():
+    d = load_json(USERS_FILE, {})
+    d.setdefault("users", [])
+    d.setdefault("invites", [])
+    return d
+
+
+def save_users(d):
+    save_json(USERS_FILE, d)
+
+
+def load_sessions():
+    SESSIONS.clear()
+    now = datetime.now()
+    for k, v in load_json(SESSIONS_FILE, {}).items():
+        try:
+            if datetime.strptime(v["exp"], TIME_FMT) > now:
+                SESSIONS[k] = v
+        except Exception:
+            continue
+
+
+def save_sessions():
+    save_json(SESSIONS_FILE, SESSIONS)
+
+
+def new_session(uid=None):
+    tok = secrets.token_urlsafe(32)
+    SESSIONS[_sha(tok)] = {"uid": uid, "exp": (datetime.now() + timedelta(days=SESSION_DAYS)).strftime(TIME_FMT)}
+    save_sessions()
+    return tok
+
+
+def create_invite(note=""):
+    d = load_users()
+    now = datetime.now()
+    d["invites"] = [i for i in d["invites"] if not i.get("used_by") and i["expires"] > now.strftime(TIME_FMT)]
+    tok = secrets.token_urlsafe(18)
+    inv = {"id": secrets.token_hex(4), "hash": _sha(tok), "note": str(note or "").strip()[:80],
+           "created": now.strftime(TIME_FMT), "expires": (now + timedelta(days=INVITE_DAYS)).strftime(TIME_FMT),
+           "used_by": None}
+    d["invites"].append(inv)
+    save_users(d)
+    return tok, inv
+
+
+def find_invite(d, tok):
+    h = _sha(tok or "")
+    for i in d["invites"]:
+        if hmac.compare_digest(i["hash"], h):
+            if i.get("used_by"):
+                raise ValueError("Це запрошення вже використано. Попросіть нове")
+            if i["expires"] <= datetime.now().strftime(TIME_FMT):
+                raise ValueError("Термін дії запрошення минув. Попросіть нове")
+            return i
+    raise ValueError("Запрошення недійсне")
+
+
+def register_user(tok, name, login, password):
+    d = load_users()
+    inv = find_invite(d, tok)
+    name, login = str(name or "").strip(), str(login or "").strip().lower()
+    if not (2 <= len(name) <= 60):
+        raise ValueError("Вкажіть ім'я (2–60 символів)")
+    if not LOGIN_RE.match(login):
+        raise ValueError("Логін: 3–32 символи – латинські літери, цифри, . _ -")
+    if any(u["login"] == login for u in d["users"]):
+        raise ValueError("Такий логін уже зайнятий")
+    if len(password or "") < 8:
+        raise ValueError("Пароль – щонайменше 8 символів")
+    u = {"id": secrets.token_hex(6), "name": name, "login": login, "pw": hash_password(password),
+         "role": "operator", "active": True, "created": datetime.now().strftime(TIME_FMT),
+         "last_login": datetime.now().strftime(TIME_FMT),
+         "invite_note": inv.get("note", "")}
+    d["users"].append(u)
+    inv["used_by"] = u["id"]
+    save_users(d)
+    log.info("Новий користувач %s (%s) за запрошенням %s", login, name, inv["id"])
+    return u
+
+
+def authenticate(login, password):
+    d = load_users()
+    login = str(login or "").strip().lower()
+    for u in d["users"]:
+        if u["login"] == login and u.get("active", True) and check_password(password or "", u["pw"]):
+            u["last_login"] = datetime.now().strftime(TIME_FMT)
+            save_users(d)
+            return u
+    return None
+
+
+def user_by_id(uid):
+    for u in load_users()["users"]:
+        if u["id"] == uid:
+            return u
+    return None
+
+
 def make_handler(mon, cfg):
     from http.server import BaseHTTPRequestHandler
+    load_sessions()
     from http.cookies import SimpleCookie
 
     class Handler(BaseHTTPRequestHandler):
@@ -1894,23 +2020,42 @@ def make_handler(mon, cfg):
             c = SimpleCookie(self.headers.get("Cookie", ""))
             return c["pm_session"].value if "pm_session" in c else None
 
-        def _logged(self):
+        def _session(self):
             t = self._token()
-            exp = SESSIONS.get(t) if t else None
-            return bool(exp and exp > datetime.now())
+            sess = SESSIONS.get(_sha(t)) if t else None
+            if not sess or sess["exp"] <= datetime.now().strftime(TIME_FMT):
+                return None
+            if sess.get("uid"):
+                u = user_by_id(sess["uid"])
+                if not u or not u.get("active", True):
+                    return None
+                return dict(sess, user=u)
+            return sess if self._pw_set() else None  # спільний пароль могли зняти
+
+        def _logged(self):
+            return self._session() is not None
+
+        def _actor(self):
+            sess = self._session()
+            if sess and sess.get("user"):
+                return sess["user"]["name"]
+            return "" if self._local() else "вхід за спільним паролем"
 
         def _pw_set(self):
             return bool(cfg.get("web_password_hash"))
 
         def _can_view(self):
-            return self._local() or not (self._pw_set() and cfg.get("web_view_requires_password")) \
-                or self._logged()
+            return self._local() or not cfg.get("web_view_requires_password") or self._logged()
 
         def _can_edit(self):
-            return self._local() or (self._pw_set() and self._logged())
+            return self._local() or self._logged()
 
         def _auth(self):
-            return {"local": self._local(), "logged_in": self._logged(), "password_set": self._pw_set(),
+            sess = self._session()
+            u = sess.get("user") if sess else None
+            return {"local": self._local(), "logged_in": bool(sess), "password_set": self._pw_set(),
+                    "login_available": self._pw_set() or bool(load_users()["users"]),
+                    "user": {"name": u["name"], "login": u["login"]} if u else None,
                     "can_edit": self._can_edit(), "can_view": self._can_view()}
 
         # --- відповіді
@@ -1933,6 +2078,10 @@ def make_handler(mon, cfg):
         def _err(self, code, msg):
             self._send(code, {"error": msg})
 
+        @staticmethod
+        def _cookie(tok):
+            return f"pm_session={tok}; Path=/; Max-Age={SESSION_DAYS * 86400}; HttpOnly; SameSite=Strict"
+
         def _end_param(self, q):
             if q.get("end"):
                 d = datetime.strptime(q["end"], "%Y-%m-%d")
@@ -1949,6 +2098,19 @@ def make_handler(mon, cfg):
                         return self._send(200, f.read(), "text/html; charset=utf-8")
                 if u.path == "/api/auth":
                     return self._send(200, self._auth())
+                if u.path == "/api/invite":
+                    inv = find_invite(load_users(), q.get("token"))
+                    return self._send(200, {"ok": True, "note": inv.get("note", ""), "expires": inv["expires"],
+                                            "office": cfg.get("office_name", "Офіс")})
+                if u.path == "/api/users":
+                    if not self._local():
+                        return self._err(403, "Лише на ноутбуці з моніторингом")
+                    d = load_users()
+                    now = datetime.now().strftime(TIME_FMT)
+                    return self._send(200, {
+                        "users": [{k: v for k, v in x.items() if k != "pw"} for x in d["users"]],
+                        "invites": [{k: v for k, v in i.items() if k != "hash"} for i in d["invites"]
+                                    if not i.get("used_by") and i["expires"] > now]})
                 if not self._can_view():
                     return self._err(401, "Потрібен вхід")
                 if u.path == "/api/status":
@@ -2037,25 +2199,76 @@ def make_handler(mon, cfg):
                     cnt, until = FAILS.get(ip, [0, None])
                     if until and until > datetime.now():
                         return self._err(429, "Забагато спроб. Спробуйте за кілька хвилин")
-                    if self._pw_set() and check_password(str(data.get("password", "")), cfg["web_password_hash"]):
+                    login, pw = str(data.get("login", "")).strip(), str(data.get("password", ""))
+                    uid = None
+                    if login:
+                        u = authenticate(login, pw)
+                        ok = u is not None
+                        uid = u["id"] if u else None
+                    else:
+                        ok = self._pw_set() and check_password(pw, cfg["web_password_hash"])
+                    if ok:
                         FAILS.pop(ip, None)
-                        tok = secrets.token_urlsafe(32)
-                        SESSIONS[tok] = datetime.now() + timedelta(days=30)
-                        return self._send(200, {"ok": True}, extra={
-                            "Set-Cookie": f"pm_session={tok}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Strict"})
+                        tok = new_session(uid)
+                        log.info("Вхід: %s з %s", login or "спільний пароль", ip)
+                        return self._send(200, {"ok": True}, extra={"Set-Cookie": self._cookie(tok)})
                     cnt += 1
                     FAILS[ip] = [cnt, datetime.now() + timedelta(minutes=5) if cnt >= 8 else None]
-                    log.warning("Невдалий вхід з %s", ip)
+                    log.warning("Невдалий вхід (%s) з %s", login or "спільний пароль", ip)
                     STOP.wait(1)
-                    return self._err(403, "Невірний пароль")
+                    return self._err(403, "Невірний логін або пароль" if login else "Невірний пароль")
                 if p == "/api/logout":
-                    SESSIONS.pop(self._token(), None)
+                    t = self._token()
+                    if t and SESSIONS.pop(_sha(t), None) is not None:
+                        save_sessions()
                     return self._send(200, {"ok": True}, extra={
                         "Set-Cookie": "pm_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"})
+                if p == "/api/register":
+                    cnt, until = FAILS.get(ip, [0, None])
+                    if until and until > datetime.now():
+                        return self._err(429, "Забагато спроб. Спробуйте за кілька хвилин")
+                    try:
+                        with LOCK:
+                            u = register_user(data.get("token"), data.get("name"), data.get("login"),
+                                              data.get("password"))
+                    except ValueError:
+                        FAILS[ip] = [cnt + 1, datetime.now() + timedelta(minutes=5) if cnt + 1 >= 8 else None]
+                        raise
+                    tok = new_session(u["id"])
+                    return self._send(200, {"ok": True, "name": u["name"]}, extra={"Set-Cookie": self._cookie(tok)})
                 if not self._can_edit():
                     return self._err(403, "Для змін увійдіть з паролем (або працюйте на ноутбуці з моніторингом)")
                 if p in LOCAL_ONLY_POST and not self._local():
                     return self._err(403, "Налаштування змінюються лише на ноутбуці з моніторингом")
+                if p == "/api/invites":
+                    tok, inv = create_invite(data.get("note"))
+                    addrs = panel_addresses(int(cfg.get("web_port", 8765)))
+                    urls = [f"{u}#invite={tok}" for u in addrs["names"] + addrs["ips"]]
+                    return self._send(200, {"ok": True, "urls": urls, "expires": inv["expires"]})
+                if p == "/api/invites/revoke":
+                    with LOCK:
+                        d = load_users()
+                        d["invites"] = [i for i in d["invites"] if i["id"] != data.get("id")]
+                        save_users(d)
+                    return self._send(200, {"ok": True})
+                if p in ("/api/users/toggle", "/api/users/delete"):
+                    with LOCK:
+                        d = load_users()
+                        u = next((x for x in d["users"] if x["id"] == data.get("id")), None)
+                        if not u:
+                            raise ValueError("Користувача не знайдено")
+                        if p == "/api/users/delete":
+                            d["users"].remove(u)
+                        else:
+                            u["active"] = not u.get("active", True)
+                        save_users(d)
+                        if p == "/api/users/delete" or not u["active"]:
+                            for k in [k for k, v in SESSIONS.items() if v.get("uid") == u["id"]]:
+                                SESSIONS.pop(k)
+                            save_sessions()
+                    log.info("Користувач %s: %s", u["login"], "видалено" if p.endswith("delete") else
+                             ("розблоковано" if u["active"] else "заблоковано"))
+                    return self._send(200, {"ok": True})
                 if p == "/api/mail/test":
                     html = _report_shell("Тестовий лист Power Monitor", datetime.now().strftime("%d.%m.%Y %H:%M"),
                                          "<p>Якщо ви бачите цей лист – надсилання звітів налаштовано правильно.</p>")
@@ -2065,7 +2278,7 @@ def make_handler(mon, cfg):
                 if p == "/api/backup":
                     kind = data.get("kind") or None
                     with LOCK:
-                        mon.set_backup(kind, ac_online())
+                        mon.set_backup(kind, ac_online(), actor=self._actor() or None)
                     return self._send(200, {"ok": True})
                 if p == "/api/generator":
                     with LOCK:
@@ -2096,7 +2309,7 @@ def make_handler(mon, cfg):
                     with LOCK:
                         if data.get("mark_outage"):
                             mon.override(OUTAGE, a, b, note="позначено вручну (див. коментар)")
-                        c = add_comment(a, b, data.get("text"), data.get("exclude_dtek"))
+                        c = add_comment(a, b, data.get("text"), data.get("exclude_dtek"), author=self._actor())
                     return self._send(200, {"ok": True, "comment": c})
                 if p == "/api/comments/delete":
                     with LOCK:
@@ -2108,8 +2321,10 @@ def make_handler(mon, cfg):
                     return self._send(200, {"ok": True})
                 if p == "/api/override":
                     with LOCK:
-                        mon.override(data["state"], parse_dt(data["start"]), parse_dt(data["end"]),
-                                     note=(data.get("note") or "виправлено вручну").strip())
+                        note = (data.get("note") or "виправлено вручну").strip()
+                        if self._actor():
+                            note = f"{note} ({self._actor()})"
+                        mon.override(data["state"], parse_dt(data["start"]), parse_dt(data["end"]), note=note[:160])
                     return self._send(200, {"ok": True})
                 if p == "/api/schedule":
                     with LOCK:
@@ -2166,7 +2381,9 @@ def make_handler(mon, cfg):
                     with LOCK:
                         cfg["web_password_hash"] = hash_password(new) if new else ""
                         save_json(CONFIG_FILE, cfg)
-                    SESSIONS.clear()
+                    for k in [k for k, v in SESSIONS.items() if not v.get("uid")]:
+                        SESSIONS.pop(k)
+                    save_sessions()
                     return self._send(200, {"ok": True})
                 return self._err(404, "Не знайдено")
             except (ValueError, KeyError) as e:

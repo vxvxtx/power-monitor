@@ -230,6 +230,14 @@ textarea:focus{border-color:#86efac;box-shadow:0 0 0 3px rgba(34,197,94,.15)}
 .chk{display:flex;align-items:flex-start;gap:8px;font-size:13px;margin:4px 0 8px;cursor:pointer}
 .chk input{margin-top:3px}
 .modal textarea{min-height:80px}
+.login.reg{z-index:90}
+.login .box.wide{width:400px;text-align:left}
+.login .box.wide h3,.login .box.wide .muted{text-align:center}
+.login .box.wide input{margin:6px 0 2px}
+.login .lbl{font-size:12px;color:var(--muted);font-weight:600;margin-top:10px;display:block}
+.side .foot .who{color:#e2e8f0;font-size:12px;margin-top:8px}
+.invlink{display:flex;gap:8px;align-items:center;margin-top:8px}
+.invlink code{flex:1;background:#f1f5f9;border:1px solid var(--line);border-radius:8px;padding:7px 10px;font-size:12px;word-break:break-all;font-family:ui-monospace,Consolas,monospace}
 </style>
 </head>
 <body>
@@ -251,6 +259,7 @@ textarea:focus{border-color:#86efac;box-shadow:0 0 0 3px rgba(34,197,94,.15)}
     <div class="foot">
       <div class="live"><span class="dot" id="liveDot"></span><span id="liveTxt">Моніторинг активний</span></div>
       <div id="pollTxt">Перевірка кожні 15 с</div>
+      <div class="who" id="who" style="display:none"></div>
       <a href="#" id="loginLink" style="display:none">🔒 Увійти для редагування</a>
       <a href="#" id="logoutBtn" style="display:none">Вийти з панелі</a>
       <div class="url" id="sideUrl" title="Адреса панелі для інших комп'ютерів"></div>
@@ -520,9 +529,17 @@ textarea:focus{border-color:#86efac;box-shadow:0 0 0 3px rgba(34,197,94,.15)}
           <label>Пароль</label><div id="pwState">—</div>
           <label>Новий пароль</label><input type="password" id="pwNew" autocomplete="new-password" placeholder="щонайменше 6 символів">
           <span></span><div class="toolbar" style="margin:0"><button class="btn primary" id="pwSet">Встановити пароль</button><button class="btn" id="pwClear">Зняти пароль</button></div>
-          <div class="hint">Без пароля з інших комп'ютерів панель лише для перегляду. З паролем – після входу можна все змінювати. На самому ноутбуці пароль не потрібен.</div>
-          <label>Вимагати пароль і для перегляду</label><label class="switch"><input type="checkbox" id="viewPw"><span></span></label>
+          <div class="hint">Спільний пароль – один на всіх (необов'язково). Краще давати людям власні профілі через запрошення нижче. На самому ноутбуці вхід не потрібен.</div>
+          <label>Вимагати вхід і для перегляду</label><label class="switch"><input type="checkbox" id="viewPw"><span></span></label>
         </div>
+      </div>
+      <div class="card mt edit-only">
+        <h3>👥 Користувачі й запрошення</h3>
+        <div class="muted">Створи запрошення й надішли посилання людині – вона сама задасть ім'я, логін і пароль. Після входу зможе ставити мітки «Генератор» / «EcoFlow», писати коментарі й виправляти журнал. Налаштування змінюються лише тут, на ноутбуці.</div>
+        <div class="toolbar" style="margin:14px 0 0"><input type="text" id="invNote" placeholder="для кого, напр. Олег, ст. сисадмін" style="min-width:280px"><button class="btn primary" id="invCreate">➕ Створити запрошення</button></div>
+        <div id="invOut"></div>
+        <table class="mt"><thead><tr><th>Ім'я</th><th>Логін</th><th>Створено</th><th>Останній вхід</th><th>Стан</th><th></th></tr></thead><tbody id="usrBody"></tbody></table>
+        <div id="invList"></div>
       </div>
       <div class="card mt">
         <form class="form" id="updForm" onsubmit="return false">
@@ -585,11 +602,30 @@ textarea:focus{border-color:#86efac;box-shadow:0 0 0 3px rgba(34,197,94,.15)}
   <div class="box">
     <div class="logo"><svg viewBox="0 0 24 24" width="28" height="28"><path d="M13 2 5 13.5h5.5L9.5 22 18 10.5h-5.5z" fill="#fff"/></svg></div>
     <h3 style="margin:0">Моніторинг світла</h3>
-    <div class="muted" style="margin-top:4px">Введіть пароль панелі</div>
-    <input type="password" id="lgPw" autocomplete="current-password" placeholder="Пароль">
+    <div class="muted" style="margin-top:4px">Вхід до панелі</div>
+    <input type="text" id="lgLogin" autocomplete="username" placeholder="Логін" style="margin-bottom:0">
+    <input type="password" id="lgPw" autocomplete="current-password" placeholder="Пароль" style="margin-top:8px">
+    <div class="note" id="lgHint" style="margin-bottom:6px">Без логіна – вхід за спільним паролем панелі</div>
     <div class="err" id="lgErr"></div>
     <button class="btn primary" id="lgBtn">Увійти</button>
     <a href="#" id="lgCancel" class="muted" style="display:inline-block;margin-top:12px;font-size:12px">Скасувати</a>
+  </div>
+</div>
+<div class="login reg" id="reg">
+  <div class="box wide">
+    <div class="logo"><svg viewBox="0 0 24 24" width="28" height="28"><path d="M13 2 5 13.5h5.5L9.5 22 18 10.5h-5.5z" fill="#fff"/></svg></div>
+    <h3 style="margin:0">Запрошення до панелі</h3>
+    <div class="muted" style="margin-top:4px" id="rgSub">Моніторинг світла</div>
+    <span class="lbl">Ваше ім'я (його видно біля ваших коментарів і позначок)</span>
+    <input type="text" id="rgName" maxlength="60" placeholder="напр. Олег Петренко">
+    <span class="lbl">Логін</span>
+    <input type="text" id="rgLogin" maxlength="32" autocomplete="username" placeholder="латиницею, напр. oleg">
+    <span class="lbl">Пароль (щонайменше 8 символів)</span>
+    <input type="password" id="rgPw" autocomplete="new-password">
+    <span class="lbl">Пароль ще раз</span>
+    <input type="password" id="rgPw2" autocomplete="new-password">
+    <div class="err" id="rgErr"></div>
+    <button class="btn primary" id="rgBtn">Створити профіль і увійти</button>
   </div>
 </div>
 <div class="toast" id="toast"></div>
@@ -688,9 +724,11 @@ async function loadStatus(){
   document.querySelectorAll('.local-only').forEach(b => b.style.display = A.local ? '' : 'none');
   if (!A.local && (location.hash || '') === '#settings') location.hash = '#overview';
   $('#ro').style.display = canEdit ? 'none' : 'block';
-  $('#ro').textContent = A.password_set ? 'Режим перегляду. Щоб змінювати дані, увійдіть з паролем (меню зліва внизу).'
-                                        : 'Режим перегляду: змінювати дані можна лише на ноутбуці, де працює моніторинг.';
-  $('#loginLink').style.display = (!A.local && A.password_set && !A.logged_in) ? '' : 'none';
+  $('#ro').textContent = A.login_available ? 'Режим перегляду. Щоб змінювати дані, увійдіть (меню зліва внизу).'
+                                           : 'Режим перегляду: змінювати дані можна лише на ноутбуці, де працює моніторинг.';
+  $('#loginLink').style.display = (!A.local && A.login_available && !A.logged_in) ? '' : 'none';
+  $('#who').style.display = A.user ? '' : 'none'; if (A.user) $('#who').textContent = '👤 ' + A.user.name;
+  $('#lgHint').style.display = A.password_set ? '' : 'none';
   $('#logoutBtn').style.display = (!A.local && A.logged_in) ? '' : 'none';
   $('#ver').textContent = 'Power Monitor ' + S.version;
   document.title = 'Моніторинг світла ' + S.version;
@@ -756,11 +794,33 @@ let loginRequired = false;
 function showLogin(required){ loginRequired = required; $('#lgCancel').style.display = required ? 'none' : ''; $('#login').classList.add('show'); setTimeout(() => $('#lgPw').focus(), 50); }
 $('#lgCancel').onclick = e => { e.preventDefault(); $('#login').classList.remove('show'); };
 async function doLogin(){
-  try { await api('/api/login', {password:$('#lgPw').value}); $('#login').classList.remove('show'); $('#lgPw').value = ''; $('#lgErr').textContent = ''; await loadStatus(); route(); toast('Вхід виконано'); }
+  try { await api('/api/login', {login:$('#lgLogin').value, password:$('#lgPw').value}); $('#login').classList.remove('show'); $('#lgPw').value = ''; $('#lgErr').textContent = ''; await loadStatus(); route(); toast('Вхід виконано'); }
   catch(e){ $('#lgErr').textContent = e.message; }
 }
 $('#lgBtn').onclick = doLogin;
 $('#lgPw').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
+$('#lgLogin').addEventListener('keydown', e => { if (e.key === 'Enter') $('#lgPw').focus(); });
+/* ---------------- реєстрація за запрошенням */
+let regToken = null;
+async function checkInvite(){
+  const m = (location.hash || '').match(/^#invite=([\w-]+)/);
+  if (!m) return false;
+  regToken = m[1];
+  $('#reg').classList.add('show');
+  try { const r = await api('/api/invite?token=' + encodeURIComponent(regToken));
+        $('#rgSub').textContent = `${r.office} · запрошення дійсне до ${dm(pd(r.expires))} ${hm(pd(r.expires))}`; setTimeout(() => $('#rgName').focus(), 50); }
+  catch(e){ $('#rgErr').textContent = e.message; $('#rgBtn').disabled = true; }
+  return true;
+}
+$('#rgBtn').onclick = async () => {
+  $('#rgErr').textContent = '';
+  if ($('#rgPw').value !== $('#rgPw2').value) return $('#rgErr').textContent = 'Паролі не збігаються';
+  try {
+    const r = await api('/api/register', {token:regToken, name:$('#rgName').value, login:$('#rgLogin').value, password:$('#rgPw').value});
+    $('#reg').classList.remove('show'); $('#login').classList.remove('show'); history.replaceState(null, '', location.pathname + '#overview');
+    await loadStatus(); route(); toast(`Вітаємо, ${r.name}! Профіль створено, ви увійшли`);
+  } catch(e){ $('#rgErr').textContent = e.message; }
+};
 async function setBackup(kind){
   const bn = S.battery_name, cur = S.backup, next = cur === kind ? null : kind;
   const name = k => k === 'GENERATOR' ? 'генератора' : bn;
@@ -788,7 +848,7 @@ async function loadJournal(){
   const cs = await api(`/api/comments?from=${$('#jFrom').value}&to=${$('#jTo').value}`);
   $('#cBody').innerHTML = cs.length ? cs.map(c => `<tr>
     <td style="white-space:nowrap">${dm(pd(c.start))} ${hm(pd(c.start))} – ${ymd(pd(c.start)) === ymd(pd(c.end)) ? '' : dm(pd(c.end)) + ' '}${hm(pd(c.end))}</td>
-    <td><span class="cmt ${c.exclude_dtek ? 'x' : ''}">💬 ${esc(c.text)}</span>${c.exclude_dtek ? ' <span class="note">не враховується в порівнянні з ДТЕК</span>' : ''}</td>
+    <td><span class="cmt ${c.exclude_dtek ? 'x' : ''}">💬 ${esc(c.text)}</span>${c.author ? ` <span class="note">– ${esc(c.author)}</span>` : ''}${c.exclude_dtek ? ' <span class="note">· не враховується в порівнянні з ДТЕК</span>' : ''}</td>
     <td style="text-align:right">${canEdit ? `<button class="iconbtn" data-del="${esc(c.id)}" title="Видалити коментар">✕</button>` : ''}</td>
   </tr>`).join('') : '<tr><td colspan="3" class="empty">Коментарів за цей період немає</td></tr>';
 }
@@ -804,6 +864,38 @@ $('#jBody').addEventListener('dblclick', e => { const tr = e.target.closest('tr[
 $('#jShow').onclick = loadJournal;
 $('#jAdd').onclick = () => { const n = new Date(); openModal('OUTAGE', new Date(n - 3600e3), n); };
 function editRow(r){ openModal(r.code, pd(r.start), pd(r.end)); }
+
+/* ---------------- користувачі */
+const dmy = s => s ? `${dm(pd(s.replace(' ', 'T')))} ${hm(pd(s.replace(' ', 'T')))}` : '—';
+async function loadUsers(){
+  let d; try { d = await api('/api/users'); } catch(e){ return; }
+  $('#usrBody').innerHTML = d.users.length ? d.users.map(u => `<tr>
+    <td><b>${esc(u.name)}</b>${u.invite_note ? `<br><span class="note">${esc(u.invite_note)}</span>` : ''}</td><td>${esc(u.login)}</td>
+    <td>${dmy(u.created)}</td><td>${dmy(u.last_login)}</td>
+    <td>${u.active ? '<span class="badge ok">активний</span>' : '<span class="badge bad">заблокований</span>'}</td>
+    <td style="text-align:right;white-space:nowrap"><button class="btn" data-ut="${u.id}">${u.active ? 'Заблокувати' : 'Розблокувати'}</button> <button class="iconbtn" data-ud="${u.id}" data-un="${esc(u.name)}" title="Видалити">✕</button></td>
+  </tr>`).join('') : '<tr><td colspan="6" class="empty">Користувачів ще немає – створи запрошення</td></tr>';
+  $('#invList').innerHTML = d.invites.length ? '<div class="note" style="margin-top:12px">Невикористані запрошення: ' + d.invites.map(i =>
+    `<span class="cmt x">${esc(i.note || 'без примітки')} · до ${dmy(i.expires)} <a href="#" data-ir="${i.id}" title="Відкликати">✕</a></span>`).join('') + '</div>' : '';
+}
+$('#invCreate').onclick = async () => {
+  try {
+    const r = await api('/api/invites', {note:$('#invNote').value});
+    $('#invNote').value = '';
+    $('#invOut').innerHTML = `<div class="note" style="margin-top:12px">Посилання діє до ${dmy(r.expires)}, одноразове. Надішли його людині (наприклад, у Teams чи Telegram):</div>`
+      + r.urls.map(u => `<div class="invlink"><code>${esc(u)}</code><button class="btn" type="button" data-copy="${esc(u)}">Копіювати</button></div>`).join('');
+    loadUsers();
+  } catch(e){ toast(e.message, true); }
+};
+$('#invOut').addEventListener('click', e => { const b = e.target.closest('[data-copy]'); if (b) copyText(b.dataset.copy).then(() => toast('Посилання скопійовано')); });
+document.addEventListener('click', async e => {
+  const t = e.target.closest('[data-ut]'), d = e.target.closest('[data-ud]'), r = e.target.closest('[data-ir]');
+  try {
+    if (t){ await api('/api/users/toggle', {id:t.dataset.ut}); loadUsers(); }
+    else if (d){ if (!confirm(`Видалити користувача ${d.dataset.un}? Його коментарі залишаться.`)) return; await api('/api/users/delete', {id:d.dataset.ud}); toast('Користувача видалено'); loadUsers(); }
+    else if (r){ e.preventDefault(); await api('/api/invites/revoke', {id:r.dataset.ir}); loadUsers(); }
+  } catch(err){ toast(err.message, true); }
+});
 
 /* ---------------- коментарі */
 function openComment(a, b, suggestOutage){
@@ -892,7 +984,8 @@ async function loadCfg(){
   mailRows();
   const A = S ? S.auth : {password_set:false};
   $('#pwState').innerHTML = A.password_set ? '<span class="badge ok">встановлено</span>' : '<span class="badge">не встановлено</span>';
-  $('#viewPw').checked = !!c.web_view_requires_password; $('#viewPw').disabled = !A.password_set;
+  $('#viewPw').checked = !!c.web_view_requires_password; $('#viewPw').disabled = !A.login_available;
+  loadUsers();
 }
 $('#pwSet').onclick = async () => { try { await api('/api/password', {new:$('#pwNew').value}); $('#pwNew').value = ''; toast('Пароль встановлено'); await loadStatus(); loadCfg(); } catch(e){ toast(e.message, true); } };
 $('#pwClear').onclick = async () => { if (!confirm('Зняти пароль? З інших ПК панель буде лише для перегляду.')) return; try { await api('/api/password', {new:''}); await api('/api/config', {web_view_requires_password:false}); toast('Пароль знято'); await loadStatus(); loadCfg(); } catch(e){ toast(e.message, true); } };
@@ -1156,6 +1249,7 @@ $('#uSave').onclick = async () => {
 /* ---------------- навігація */
 const loaders = {journal:loadJournal, stats:loadStats, schedule:loadSchedule, generator:loadGenerator, reports:loadReport, settings:loadCfg};
 function route(){
+  if ((location.hash || '').startsWith('#invite=')) { checkInvite(); return; }
   const p = (location.hash || '#overview').slice(1);
   const page = document.getElementById('p-' + p) ? p : 'overview';
   document.querySelectorAll('.page').forEach(x => x.classList.toggle('show', x.id === 'p-' + page));
